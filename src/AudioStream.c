@@ -60,10 +60,10 @@ static void AudioPingThreadProc(void* context) {
             pingCount++;
             AudioPingPayload.sequenceNumber = BE32(pingCount);
 
-            sendto(rtpSocket, (char*)&AudioPingPayload, sizeof(AudioPingPayload), 0, (struct sockaddr*)&saddr, AddrLen);
+            ProxyTransportSendUdpTo(rtpSocket, (char*)&AudioPingPayload, sizeof(AudioPingPayload), (struct sockaddr*)&saddr, AddrLen);
         }
         else {
-            sendto(rtpSocket, legacyPingData, sizeof(legacyPingData), 0, (struct sockaddr*)&saddr, AddrLen);
+            ProxyTransportSendUdpTo(rtpSocket, legacyPingData, sizeof(legacyPingData), (struct sockaddr*)&saddr, AddrLen);
         }
 
         PltSleepMsInterruptible(&udpPingThread, 500);
@@ -103,6 +103,8 @@ int notifyAudioPortNegotiationComplete(void) {
     if (rtpSocket == INVALID_SOCKET) {
         return LastSocketFail();
     }
+
+    ProxyTransportOpenUdpAssociation(rtpSocket, &RemoteAddr, AudioPortNumber);
 
     // We may receive audio before our threads are started, but that's okay. We'll
     // drop the first 1 second of audio packets to catch up with the backlog.

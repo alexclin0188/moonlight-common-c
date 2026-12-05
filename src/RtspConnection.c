@@ -1058,6 +1058,10 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
 
     // Initialize global state
     useEnet = (AppVersionQuad[0] >= 5) && (AppVersionQuad[0] <= 7) && (AppVersionQuad[2] < 404);
+    if (ProxyTransportIsEnabled()) {
+        // ENet RTSP needs raw UDP; in app-proxy mode use TCP RTSP instead.
+        useEnet = false;
+    }
     currentSeqNumber = 1;
     hasSessionId = false;
     controlStreamId = APP_VERSION_AT_LEAST(7, 1, 431) ? "streamid=control/13/0" : "streamid=control/1/0";

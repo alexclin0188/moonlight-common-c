@@ -1,4 +1,9 @@
 #include "Limelight-internal.h"
+#include <pthread.h>
+
+// Forward declaration: the proxy globals are defined with the SOCKS5 helpers
+// below, but recvUdpSocket()/bindUdpSocket() appear earlier in this file.
+static bool g_proxyEnabled;
 
 #define TEST_PORT_TIMEOUT_SEC 3
 
@@ -182,6 +187,13 @@ bool isSocketReadable(SOCKET s) {
 int recvUdpSocket(SOCKET s, char* buffer, int size, bool useSelect) {
     int err;
 
+    if (g_proxyEnabled) {
+        err = ProxyTransportRecvUdp(s, buffer, size, useSelect);
+        if (err != -2) {
+            return err;
+        }
+    }
+
     do {
         if (useSelect) {
             struct pollfd pfd;
@@ -324,6 +336,12 @@ SOCKET bindUdpSocket(int addressFamily, struct sockaddr_storage* localAddr, SOCK
     s = createSocket(addressFamily, SOCK_DGRAM, IPPROTO_UDP, false);
     if (s == INVALID_SOCKET) {
         return INVALID_SOCKET;
+    }
+
+    // The in-app proxy owns the tunnel; a local address inferred from a
+    // non-proxied UDP connect is meaningless here, so bind wildcard instead.
+    if (g_proxyEnabled) {
+        localAddr = NULL;
     }
 
     // Use localAddr to bind if it was provided
@@ -476,11 +494,808 @@ SOCKET createSocket(int addressFamily, int socketType, int protocol, bool nonBlo
     return s;
 }
 
+// MARK: - In-app SOCKS5 proxy transport
+//
+// The virtual LAN runs entirely inside the app: EasyTier exposes a local
+// SOCKS5 portal and these helpers make MoonLink's BSD sockets use it. All
+// state is process-global because moonlight-common has no per-stream context
+// available at the socket layer.
+
+static bool g_proxyEnabled = false;
+static char g_proxyHost[256];
+static unsigned short g_proxyPort = 0;
+
+#define MAX_UDP_ASSOCIATIONS 8
+
+typedef struct _UDP_ASSOCIATION {
+    SOCKET socket;
+    SOCKET control;
+    struct sockaddr_storage relay;
+    SOCKADDR_LEN relayLen;
+    bool used;
+} UDP_ASSOCIATION;
+
+static UDP_ASSOCIATION g_udpAssociations[MAX_UDP_ASSOCIATIONS];
+
+// 关联表被多条线程访问：ENet relay 线程、视频/音频收包线程、主线程的
+// ProxyTransportShutdown。没有锁会出现「关联刚建立就被 Shutdown 清掉」
+// 或「两个线程抢同一个 slot」的数据竞争（症状：ENet 8 秒超时）。
+static pthread_mutex_t g_associationLock = PTHREAD_MUTEX_INITIALIZER;
+
+void ProxyTransportConfigure(const char* host, unsigned short port) {
+    if (host && host[0] != '\0' && port != 0) {
+        strncpy(g_proxyHost, host, sizeof(g_proxyHost) - 1);
+        g_proxyHost[sizeof(g_proxyHost) - 1] = '\0';
+        g_proxyPort = port;
+        g_proxyEnabled = true;
+        Limelog("ProxyTransport enabled: %s:%u\n", g_proxyHost, g_proxyPort);
+    }
+    else {
+        ProxyTransportShutdown();
+        g_proxyEnabled = false;
+        g_proxyHost[0] = '\0';
+        g_proxyPort = 0;
+    }
+}
+
+bool ProxyTransportIsEnabled(void) {
+    return g_proxyEnabled;
+}
+
+void ProxyTransportShutdown(void) {
+    int released = 0;
+    pthread_mutex_lock(&g_associationLock);
+    for (int i = 0; i < MAX_UDP_ASSOCIATIONS; i++) {
+        if (g_udpAssociations[i].used) {
+            // 只关 SOCKS5 控制连接：数据 socket (association->socket) 归 moonlight 所有，
+            // 由 stopVideoStream/stopAudioStream 各自关闭，这里不能碰。
+            closeSocket(g_udpAssociations[i].control);
+            g_udpAssociations[i].control = INVALID_SOCKET;
+            g_udpAssociations[i].socket = INVALID_SOCKET;
+            g_udpAssociations[i].used = false;
+            released++;
+        }
+    }
+    pthread_mutex_unlock(&g_associationLock);
+    if (released > 0) {
+        Limelog("ProxyTransport: released %d UDP association(s)\n", released);
+    }
+}
+
+static int proxyWriteAll(SOCKET s, const void* buffer, size_t length) {
+    const char* cursor = (const char*)buffer;
+    size_t sent = 0;
+    while (sent < length) {
+        int result = (int)send(s, cursor + sent, (int)(length - sent), 0);
+        if (result <= 0) {
+            return -1;
+        }
+        sent += (size_t)result;
+    }
+    return 0;
+}
+
+static int proxyReadAll(SOCKET s, void* buffer, size_t length) {
+    char* cursor = (char*)buffer;
+    size_t received = 0;
+    while (received < length) {
+        int result = (int)recv(s, cursor + received, (int)(length - received), 0);
+        if (result <= 0) {
+            return -1;
+        }
+        received += (size_t)result;
+    }
+    return 0;
+}
+
+static int proxyResolveAddress(struct sockaddr_storage* address, SOCKADDR_LEN* addressLen) {
+    struct addrinfo hints;
+    struct addrinfo* result = NULL;
+    char portString[8];
+
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_protocol = IPPROTO_TCP;
+    snprintf(portString, sizeof(portString), "%u", g_proxyPort);
+
+    if (getaddrinfo(g_proxyHost, portString, &hints, &result) != 0 || result == NULL) {
+        return -1;
+    }
+
+    memcpy(address, result->ai_addr, result->ai_addrlen);
+    *addressLen = (SOCKADDR_LEN)result->ai_addrlen;
+    freeaddrinfo(result);
+    return 0;
+}
+
+static SOCKET proxyConnectTcp(int timeoutSec) {
+    struct sockaddr_storage proxyAddress;
+    SOCKADDR_LEN proxyAddressLen = 0;
+    struct pollfd pfd;
+    SOCKET s;
+    int err;
+
+    if (proxyResolveAddress(&proxyAddress, &proxyAddressLen) < 0) {
+        SetLastSocketError(EHOSTUNREACH);
+        return INVALID_SOCKET;
+    }
+
+    s = createSocket(proxyAddress.ss_family, SOCK_STREAM, IPPROTO_TCP, true);
+    if (s == INVALID_SOCKET) {
+        return INVALID_SOCKET;
+    }
+
+    err = connect(s, (struct sockaddr*)&proxyAddress, proxyAddressLen);
+    if (err < 0) {
+        err = (int)LastSocketError();
+        if (err != EWOULDBLOCK && err != EAGAIN && err != EINPROGRESS) {
+            closeSocket(s);
+            SetLastSocketError(err);
+            return INVALID_SOCKET;
+        }
+    }
+
+    pfd.fd = s;
+    pfd.events = POLLOUT;
+    err = pollSockets(&pfd, 1, timeoutSec * 1000);
+    if (err <= 0) {
+        closeSocket(s);
+        SetLastSocketError(err == 0 ? ETIMEDOUT : LastSocketError());
+        return INVALID_SOCKET;
+    }
+
+    {
+        SOCKADDR_LEN len = sizeof(err);
+        getsockopt(s, SOL_SOCKET, SO_ERROR, (char*)&err, &len);
+        if (err != 0) {
+            closeSocket(s);
+            SetLastSocketError(err);
+            return INVALID_SOCKET;
+        }
+    }
+
+    setSocketNonBlocking(s, false);
+#if defined(SO_RCVTIMEO)
+    {
+        struct timeval tv;
+        tv.tv_sec = timeoutSec;
+        tv.tv_usec = 0;
+        setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (char*)&tv, sizeof(tv));
+        setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (char*)&tv, sizeof(tv));
+    }
+#endif
+    return s;
+}
+
+static int appendSocksTarget(unsigned char* buffer, const struct sockaddr_storage* address, unsigned short port) {
+    if (address->ss_family == AF_INET) {
+        const struct sockaddr_in* sin = (const struct sockaddr_in*)address;
+        buffer[0] = 0x01;
+        memcpy(&buffer[1], &sin->sin_addr, 4);
+        buffer[5] = (unsigned char)(port >> 8);
+        buffer[6] = (unsigned char)(port & 0xFF);
+        return 7;
+    }
+#ifdef AF_INET6
+    if (address->ss_family == AF_INET6) {
+        const struct sockaddr_in6* sin6 = (const struct sockaddr_in6*)address;
+        buffer[0] = 0x04;
+        memcpy(&buffer[1], &sin6->sin6_addr, 16);
+        buffer[17] = (unsigned char)(port >> 8);
+        buffer[18] = (unsigned char)(port & 0xFF);
+        return 19;
+    }
+#endif
+    return -1;
+}
+
+static int readSocksReply(SOCKET s, struct sockaddr_storage* boundAddress, SOCKADDR_LEN* boundAddressLen) {
+    unsigned char header[4];
+    unsigned char addressBuffer[256];
+    size_t addressLength;
+    unsigned short port;
+
+    if (proxyReadAll(s, header, sizeof(header)) < 0) {
+        return -1;
+    }
+    if (header[0] != 0x05 || header[1] != 0x00) {
+        return -1;
+    }
+
+    switch (header[3]) {
+        case 0x01:
+            addressLength = 4;
+            break;
+        case 0x04:
+            addressLength = 16;
+            break;
+        case 0x03:
+            if (proxyReadAll(s, addressBuffer, 1) < 0) {
+                return -1;
+            }
+            addressLength = addressBuffer[0];
+            break;
+        default:
+            return -1;
+    }
+
+    if (addressLength > 0 && proxyReadAll(s, addressBuffer, addressLength) < 0) {
+        return -1;
+    }
+    if (proxyReadAll(s, addressBuffer, 2) < 0) {
+        return -1;
+    }
+    port = (unsigned short)((addressBuffer[0] << 8) | addressBuffer[1]);
+
+    if (boundAddress && boundAddressLen) {
+        memset(boundAddress, 0, sizeof(*boundAddress));
+        if (header[3] == 0x01) {
+            struct sockaddr_in* sin = (struct sockaddr_in*)boundAddress;
+            sin->sin_family = AF_INET;
+            sin->sin_port = htons(port);
+            memcpy(&sin->sin_addr, addressBuffer, 4);
+            *boundAddressLen = sizeof(*sin);
+        }
+#ifdef AF_INET6
+        else if (header[3] == 0x04) {
+            struct sockaddr_in6* sin6 = (struct sockaddr_in6*)boundAddress;
+            sin6->sin6_family = AF_INET6;
+            sin6->sin6_port = htons(port);
+            memcpy(&sin6->sin6_addr, addressBuffer, 16);
+            *boundAddressLen = sizeof(*sin6);
+        }
+#endif
+        else {
+            *boundAddressLen = 0;
+        }
+    }
+    return 0;
+}
+
+static int socks5Handshake(SOCKET s) {
+    unsigned char greeting[3] = { 0x05, 0x01, 0x00 };
+    unsigned char method[2];
+    if (proxyWriteAll(s, greeting, sizeof(greeting)) < 0 ||
+        proxyReadAll(s, method, sizeof(method)) < 0) {
+        return -1;
+    }
+    if (method[0] != 0x05 || method[1] != 0x00) {
+        return -1;
+    }
+    return 0;
+}
+
+static SOCKET socks5ConnectTcp(const struct sockaddr_storage* dstaddr, SOCKADDR_LEN addrlen,
+                               unsigned short port, int timeoutSec) {
+    SOCKET s = proxyConnectTcp(timeoutSec);
+    unsigned char request[32];
+    unsigned char reply[4];
+    int targetLength;
+    int err;
+
+    (void)addrlen;
+    if (s == INVALID_SOCKET) {
+        return INVALID_SOCKET;
+    }
+    if (socks5Handshake(s) < 0) {
+        closeSocket(s);
+        SetLastSocketError(ECONNREFUSED);
+        return INVALID_SOCKET;
+    }
+
+    request[0] = 0x05;
+    request[1] = 0x01;
+    request[2] = 0x00;
+    targetLength = appendSocksTarget(&request[3], dstaddr, port);
+    if (targetLength < 0) {
+        closeSocket(s);
+        SetLastSocketError(EAFNOSUPPORT);
+        return INVALID_SOCKET;
+    }
+    if (proxyWriteAll(s, request, (size_t)(3 + targetLength)) < 0 ||
+        proxyReadAll(s, reply, sizeof(reply)) < 0) {
+        closeSocket(s);
+        SetLastSocketError(ECONNREFUSED);
+        return INVALID_SOCKET;
+    }
+
+    if (reply[0] != 0x05) {
+        closeSocket(s);
+        SetLastSocketError(EPROTO);
+        return INVALID_SOCKET;
+    }
+    if (reply[1] != 0x00) {
+        switch (reply[1]) {
+            case 0x02: err = EACCES; break;
+            case 0x03: err = ENETUNREACH; break;
+            case 0x04: err = EHOSTUNREACH; break;
+            case 0x05: err = ECONNREFUSED; break;
+            case 0x06: err = ETIMEDOUT; break;
+            default: err = ECONNREFUSED; break;
+        }
+        closeSocket(s);
+        SetLastSocketError(err);
+        return INVALID_SOCKET;
+    }
+
+    // Consume the variable-length bound address in the reply.
+    {
+        unsigned char buffer[256];
+        size_t addressLength;
+        switch (reply[3]) {
+            case 0x01: addressLength = 4; break;
+            case 0x04: addressLength = 16; break;
+            case 0x03:
+                if (proxyReadAll(s, buffer, 1) < 0) {
+                    closeSocket(s);
+                    SetLastSocketError(EPROTO);
+                    return INVALID_SOCKET;
+                }
+                addressLength = buffer[0];
+                break;
+            default:
+                closeSocket(s);
+                SetLastSocketError(EPROTO);
+                return INVALID_SOCKET;
+        }
+        if (addressLength > 0 && proxyReadAll(s, buffer, addressLength) < 0) {
+            closeSocket(s);
+            SetLastSocketError(EPROTO);
+            return INVALID_SOCKET;
+        }
+        if (proxyReadAll(s, buffer, 2) < 0) {
+            closeSocket(s);
+            SetLastSocketError(EPROTO);
+            return INVALID_SOCKET;
+        }
+    }
+
+    return s;
+}
+
+// 调用方必须已持有 g_associationLock。
+static UDP_ASSOCIATION* findUdpAssociationLocked(SOCKET socket) {
+    for (int i = 0; i < MAX_UDP_ASSOCIATIONS; i++) {
+        if (g_udpAssociations[i].used && g_udpAssociations[i].socket == socket) {
+            return &g_udpAssociations[i];
+        }
+    }
+    return NULL;
+}
+
+int ProxyTransportOpenUdpAssociation(SOCKET socket, const struct sockaddr_storage* target,
+                                     unsigned short port) {
+    UDP_ASSOCIATION* association;
+    SOCKET control;
+    unsigned char request[16];
+    struct sockaddr_storage relay;
+    SOCKADDR_LEN relayLen = 0;
+
+    (void)target;
+    (void)port;
+
+    if (!g_proxyEnabled) {
+        return 0;
+    }
+    pthread_mutex_lock(&g_associationLock);
+    if (findUdpAssociationLocked(socket) != NULL) {
+        pthread_mutex_unlock(&g_associationLock);
+        return 0;
+    }
+    // 先占位（used=true）再放锁：避免另一线程对同一个 socket 重复建关联。
+    association = NULL;
+    for (int i = 0; i < MAX_UDP_ASSOCIATIONS; i++) {
+        if (!g_udpAssociations[i].used) {
+            association = &g_udpAssociations[i];
+            association->used = true;
+            association->socket = socket;
+            association->control = INVALID_SOCKET;
+            association->relayLen = 0;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_associationLock);
+    if (association == NULL) {
+        SetLastSocketError(EMFILE);
+        return -1;
+    }
+    Limelog("ProxyTransport: opening UDP association for socket %d\n", (int)socket);
+
+    control = proxyConnectTcp(5);
+    if (control == INVALID_SOCKET) {
+        Limelog("ProxyTransport: UDP association control connect failed: %d\n", (int)LastSocketError());
+        pthread_mutex_lock(&g_associationLock);
+        association->used = false;
+        association->socket = INVALID_SOCKET;
+        pthread_mutex_unlock(&g_associationLock);
+        return -1;
+    }
+    if (socks5Handshake(control) < 0) {
+        Limelog("ProxyTransport: UDP association handshake failed\n");
+        closeSocket(control);
+        pthread_mutex_lock(&g_associationLock);
+        association->used = false;
+        association->socket = INVALID_SOCKET;
+        pthread_mutex_unlock(&g_associationLock);
+        SetLastSocketError(ECONNREFUSED);
+        return -1;
+    }
+
+    request[0] = 0x05;
+    request[1] = 0x03;
+    request[2] = 0x00;
+    request[3] = 0x01;
+    memset(&request[4], 0, 6);
+    if (proxyWriteAll(control, request, 10) < 0 ||
+        readSocksReply(control, &relay, &relayLen) < 0 ||
+        relayLen == 0) {
+        closeSocket(control);
+        pthread_mutex_lock(&g_associationLock);
+        association->used = false;
+        association->socket = INVALID_SOCKET;
+        pthread_mutex_unlock(&g_associationLock);
+        SetLastSocketError(ECONNREFUSED);
+        return -1;
+    }
+
+    {
+        char relayText[64];
+        if (relay.ss_family == AF_INET) {
+            struct sockaddr_in* sin = (struct sockaddr_in*)&relay;
+            unsigned char* b = (unsigned char*)&sin->sin_addr;
+            snprintf(relayText, sizeof(relayText), "%u.%u.%u.%u:%u",
+                     b[0], b[1], b[2], b[3], ntohs(sin->sin_port));
+        }
+        else {
+            snprintf(relayText, sizeof(relayText), "family=%d", relay.ss_family);
+        }
+        Limelog("ProxyTransport: UDP ASSOCIATE relay=%s\n", relayText);
+    }
+
+    // EasyTier in no_tun mode replies with the association socket's OVERLAY address
+    // (e.g. 173.7.0.1 / 159.41.0.1) because HostSocks5UdpAssociation::local_addr()
+    // returns the virtual-netstack socket's address, not the host-side one. The host
+    // routes those to the physical uplink, so datagrams never come back.
+    //
+    // The association socket itself lives in the host network stack and is bound on
+    // the local interface, so retargeting the reply to loopback with the same port
+    // reaches it. Verified on Mi Max 2: control stream + video/audio all flow.
+    if (relay.ss_family == AF_INET) {
+        ((struct sockaddr_in*)&relay)->sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    }
+    else if (relay.ss_family == AF_INET6) {
+        ((struct sockaddr_in6*)&relay)->sin6_addr = in6addr_loopback;
+    }
+
+    pthread_mutex_lock(&g_associationLock);
+    association->control = control;
+    association->relay = relay;
+    association->relayLen = relayLen;
+    pthread_mutex_unlock(&g_associationLock);
+    return 0;
+}
+
+static unsigned short addressPort(const struct sockaddr* address) {
+    if (address->sa_family == AF_INET) {
+        return ntohs(((const struct sockaddr_in*)address)->sin_port);
+    }
+#ifdef AF_INET6
+    if (address->sa_family == AF_INET6) {
+        return ntohs(((const struct sockaddr_in6*)address)->sin6_port);
+    }
+#endif
+    return 0;
+}
+
+int ProxyTransportSendUdpTo(SOCKET socket, const char* buffer, int size,
+                            const struct sockaddr* destination, SOCKADDR_LEN destinationLen) {
+    UDP_ASSOCIATION* association;
+    struct sockaddr_storage relayCopy;
+    SOCKADDR_LEN relayLenCopy;
+    unsigned char* packet;
+    int targetLength;
+    int packetLength;
+    int result;
+
+    if (!g_proxyEnabled) {
+        return (int)sendto(socket, buffer, size, 0, destination, destinationLen);
+    }
+
+    /* 取关联（表操作持锁，超出范围即放锁），随后把 relay 地址拷出来 —— sendto 是
+     * 阻塞调用，不能持锁。 */
+    pthread_mutex_lock(&g_associationLock);
+    association = findUdpAssociationLocked(socket);
+    if (association == NULL || association->relayLen == 0) {
+        pthread_mutex_unlock(&g_associationLock);
+        if (ProxyTransportOpenUdpAssociation(socket, (const struct sockaddr_storage*)destination, 0) < 0) {
+            return -1;
+        }
+        pthread_mutex_lock(&g_associationLock);
+        association = findUdpAssociationLocked(socket);
+        if (association == NULL || association->relayLen == 0) {
+            pthread_mutex_unlock(&g_associationLock);
+            return -1;
+        }
+    }
+    relayCopy = association->relay;
+    relayLenCopy = association->relayLen;
+    pthread_mutex_unlock(&g_associationLock);
+
+    packet = (unsigned char*)malloc((size_t)size + 32);
+    if (packet == NULL) {
+        SetLastSocketError(ENOMEM);
+        return -1;
+    }
+    packet[0] = 0x00;
+    packet[1] = 0x00;
+    packet[2] = 0x00;
+    targetLength = appendSocksTarget(&packet[3], (const struct sockaddr_storage*)destination,
+                                    addressPort(destination));
+    if (targetLength < 0) {
+        free(packet);
+        SetLastSocketError(EAFNOSUPPORT);
+        return -1;
+    }
+    memcpy(&packet[3 + targetLength], buffer, (size_t)size);
+    packetLength = 3 + targetLength + size;
+    result = (int)sendto(socket, (const char*)packet, packetLength, 0,
+                         (const struct sockaddr*)&relayCopy, relayLenCopy);
+    free(packet);
+    return result < 0 ? result : size;
+}
+
+int ProxyTransportRecvUdp(SOCKET socket, char* buffer, int size, bool useSelect) {
+    UDP_ASSOCIATION* association;
+    unsigned char* packet;
+    int result;
+
+    if (!g_proxyEnabled) {
+        return -2;
+    }
+    pthread_mutex_lock(&g_associationLock);
+    association = findUdpAssociationLocked(socket);
+    if (association == NULL || association->relayLen == 0) {
+        pthread_mutex_unlock(&g_associationLock);
+        return -2;
+    }
+    pthread_mutex_unlock(&g_associationLock);
+
+    if (useSelect) {
+        struct pollfd pfd;
+        pfd.fd = socket;
+        pfd.events = POLLIN;
+        result = pollSockets(&pfd, 1, UDP_RECV_POLL_TIMEOUT_MS);
+        if (result <= 0) {
+            return result;
+        }
+    }
+
+    packet = (unsigned char*)malloc((size_t)size + 300);
+    if (packet == NULL) {
+        SetLastSocketError(ENOMEM);
+        return -1;
+    }
+    result = (int)recvfrom(socket, (char*)packet, size + 300, 0, NULL, NULL);
+    if (result < 0) {
+        free(packet);
+        return result;
+    }
+
+    if (result < 4) {
+        free(packet);
+        return 0;
+    }
+
+    {
+        int headerLength;
+        switch (packet[3]) {
+            case 0x01: headerLength = 4 + 4 + 2; break;
+            case 0x04: headerLength = 4 + 16 + 2; break;
+            case 0x03:
+                if (result < 5) {
+                    free(packet);
+                    return 0;
+                }
+                headerLength = 4 + 1 + packet[4] + 2;
+                break;
+            default:
+                free(packet);
+                return 0;
+        }
+        if (result < headerLength) {
+            free(packet);
+            return 0;
+        }
+        int payloadLength = result - headerLength;
+        if (payloadLength > size) {
+            payloadLength = size;
+        }
+        memcpy(buffer, packet + headerLength, (size_t)payloadLength);
+        free(packet);
+        return payloadLength;
+    }
+}
+
+// MARK: - ENet loopback relay
+//
+// ENet owns its UDP socket, so we cannot inject SOCKS5 framing into it. The
+// relay gives ENet a local loopback peer and forwards payloads through a
+// dedicated SOCKS5 UDP association.
+
+static SOCKET g_relaySocket = INVALID_SOCKET;
+static pthread_t g_relayThread;
+// Relay 的本地端（复用路径需要返回同一组值，否则 ENet 会指向已关闭的端口）
+static struct sockaddr_in g_relayLocal;
+static unsigned short g_relayLocalPort = 0;
+static volatile bool g_relayRunning = false;
+static struct sockaddr_storage g_relayTarget;
+static SOCKADDR_LEN g_relayTargetLen = 0;
+static struct sockaddr_storage g_relayClient;
+static SOCKADDR_LEN g_relayClientLen = 0;
+
+static int socksUdpHeaderLength(const unsigned char* packet, int length) {
+    if (length < 4) {
+        return -1;
+    }
+    switch (packet[3]) {
+        case 0x01:
+            return length >= 10 ? 10 : -1;
+        case 0x04:
+            return length >= 22 ? 22 : -1;
+        case 0x03:
+            return length >= 5 ? (5 + packet[4] + 2) : -1;
+        default:
+            return -1;
+    }
+}
+
+static bool sockaddrEqual(const struct sockaddr_storage* a, SOCKADDR_LEN aLen,
+                          const struct sockaddr_storage* b, SOCKADDR_LEN bLen) {
+    if (aLen != bLen || a->ss_family != b->ss_family) {
+        return false;
+    }
+    if (a->ss_family == AF_INET) {
+        const struct sockaddr_in* aa = (const struct sockaddr_in*)a;
+        const struct sockaddr_in* bb = (const struct sockaddr_in*)b;
+        return aa->sin_port == bb->sin_port &&
+               memcmp(&aa->sin_addr, &bb->sin_addr, sizeof(aa->sin_addr)) == 0;
+    }
+#ifdef AF_INET6
+    if (a->ss_family == AF_INET6) {
+        const struct sockaddr_in6* aa = (const struct sockaddr_in6*)a;
+        const struct sockaddr_in6* bb = (const struct sockaddr_in6*)b;
+        return aa->sin6_port == bb->sin6_port &&
+               memcmp(&aa->sin6_addr, &bb->sin6_addr, sizeof(aa->sin6_addr)) == 0;
+    }
+#endif
+    return false;
+}
+
+static void* enetRelayThreadProc(void* context) {
+    unsigned char* buffer = (unsigned char*)malloc(65536);
+    (void)context;
+    if (buffer == NULL) {
+        return NULL;
+    }
+
+    while (g_relayRunning) {
+        struct pollfd pfd;
+        struct sockaddr_storage source;
+        SOCKADDR_LEN sourceLen = sizeof(source);
+        int result;
+
+        pfd.fd = g_relaySocket;
+        pfd.events = POLLIN;
+        result = pollSockets(&pfd, 1, 100);
+        if (result <= 0) {
+            continue;
+        }
+
+        result = (int)recvfrom(g_relaySocket, (char*)buffer, 65536, 0,
+                               (struct sockaddr*)&source, &sourceLen);
+        if (result <= 0) {
+            continue;
+        }
+
+        if (g_relayClientLen == 0 ||
+            sockaddrEqual(&source, sourceLen, &g_relayClient, g_relayClientLen)) {
+            g_relayClient = source;
+            g_relayClientLen = sourceLen;
+            ProxyTransportSendUdpTo(g_relaySocket, (const char*)buffer, result,
+                                    (const struct sockaddr*)&g_relayTarget, g_relayTargetLen);
+        }
+        else {
+            int headerLength = socksUdpHeaderLength(buffer, result);
+            if (headerLength < 0 || result <= headerLength || g_relayClientLen == 0) {
+                continue;
+            }
+            sendto(g_relaySocket, (const char*)buffer + headerLength, result - headerLength, 0,
+                   (struct sockaddr*)&g_relayClient, g_relayClientLen);
+        }
+    }
+
+    free(buffer);
+    return NULL;
+}
+
+int ProxyTransportStartEnetRelay(const struct sockaddr_storage* target, unsigned short port,
+                                 struct sockaddr_storage* localAddress, unsigned short* localPort) {
+    struct sockaddr_in bindAddress;
+    SOCKADDR_LEN bindLength = sizeof(bindAddress);
+
+    (void)port;
+    if (!g_proxyEnabled || target == NULL || localAddress == NULL || localPort == NULL) {
+        return -1;
+    }
+    if (g_relayRunning) {
+        // 已在运行：把同一个本地端返回给调用方，避免指向已失效的地址。
+        memcpy(localAddress, &g_relayLocal, sizeof(g_relayLocal));
+        *localPort = g_relayLocalPort;
+        return 0;
+    }
+
+    g_relaySocket = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (g_relaySocket == INVALID_SOCKET) {
+        Limelog("ProxyTransport: relay socket() failed: %d\n", (int)LastSocketError());
+        return -1;
+    }
+
+    memset(&bindAddress, 0, sizeof(bindAddress));
+    bindAddress.sin_family = AF_INET;
+    bindAddress.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bindAddress.sin_port = 0;
+    if (bind(g_relaySocket, (struct sockaddr*)&bindAddress, sizeof(bindAddress)) < 0 ||
+        getsockname(g_relaySocket, (struct sockaddr*)&bindAddress, &bindLength) < 0) {
+        Limelog("ProxyTransport: relay bind failed: %d\n", (int)LastSocketError());
+        closeSocket(g_relaySocket);
+        g_relaySocket = INVALID_SOCKET;
+        return -1;
+    }
+
+    g_relayTarget = *target;
+    g_relayTargetLen = target->ss_family == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6);
+    g_relayClientLen = 0;
+    g_relayRunning = true;
+    if (pthread_create(&g_relayThread, NULL, enetRelayThreadProc, NULL) != 0) {
+        g_relayRunning = false;
+        closeSocket(g_relaySocket);
+        g_relaySocket = INVALID_SOCKET;
+        return -1;
+    }
+
+    memcpy(&g_relayLocal, &bindAddress, sizeof(bindAddress));
+    g_relayLocalPort = ntohs(bindAddress.sin_port);
+    memcpy(localAddress, &bindAddress, sizeof(bindAddress));
+    *localPort = g_relayLocalPort;
+    Limelog("ProxyTransport relay listening on 127.0.0.1:%u\n", *localPort);
+    return 0;
+}
+
+void ProxyTransportStopEnetRelay(void) {
+    if (!g_relayRunning) {
+        return;
+    }
+    g_relayRunning = false;
+    pthread_join(g_relayThread, NULL);
+    if (g_relaySocket != INVALID_SOCKET) {
+        closeSocket(g_relaySocket);
+        g_relaySocket = INVALID_SOCKET;
+    }
+    g_relayLocalPort = 0;
+    memset(&g_relayLocal, 0, sizeof(g_relayLocal));
+    Limelog("ProxyTransport relay stopped\n");
+}
+
 SOCKET connectTcpSocket(struct sockaddr_storage* dstaddr, SOCKADDR_LEN addrlen, unsigned short port, int timeoutSec) {
     SOCKET s;
     LC_SOCKADDR addr;
     struct pollfd pfd;
     int err;
+
+    if (g_proxyEnabled) {
+        return socks5ConnectTcp(dstaddr, addrlen, port, timeoutSec);
+    }
 
     // Create a non-blocking TCP socket
     s = createSocket(dstaddr->ss_family, SOCK_STREAM, IPPROTO_TCP, true);

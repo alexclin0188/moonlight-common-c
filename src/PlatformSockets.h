@@ -122,6 +122,18 @@ void addrToUrlSafeString(struct sockaddr_storage* addr, char* string, size_t str
 
 SOCKET createSocket(int addressFamily, int socketType, int protocol, bool nonBlocking);
 SOCKET connectTcpSocket(struct sockaddr_storage* dstaddr, SOCKADDR_LEN addrlen, unsigned short port, int timeoutSec);
+
+// In-app SOCKS5 proxy transport (EasyTier local portal).
+void ProxyTransportConfigure(const char* host, unsigned short port);
+bool ProxyTransportIsEnabled(void);
+void ProxyTransportShutdown(void);
+int ProxyTransportOpenUdpAssociation(SOCKET socket, const struct sockaddr_storage* target, unsigned short port);
+int ProxyTransportSendUdpTo(SOCKET socket, const char* buffer, int size,
+                            const struct sockaddr* destination, SOCKADDR_LEN destinationLen);
+int ProxyTransportRecvUdp(SOCKET socket, char* buffer, int size, bool useSelect);
+int ProxyTransportStartEnetRelay(const struct sockaddr_storage* target, unsigned short port,
+                                 struct sockaddr_storage* localAddress, unsigned short* localPort);
+void ProxyTransportStopEnetRelay(void);
 int getLocalAddressByUdpConnect(const struct sockaddr_storage* targetAddr, SOCKADDR_LEN targetAddrLen,  unsigned short targetPort,
                                 struct sockaddr_storage* localAddr, SOCKADDR_LEN* localAddrLen);
 int sendMtuSafe(SOCKET s, char* buffer, int size);

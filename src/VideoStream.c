@@ -68,10 +68,10 @@ static void VideoPingThreadProc(void* context) {
             pingCount++;
             VideoPingPayload.sequenceNumber = BE32(pingCount);
 
-            sendto(rtpSocket, (char*)&VideoPingPayload, sizeof(VideoPingPayload), 0, (struct sockaddr*)&saddr, AddrLen);
+            ProxyTransportSendUdpTo(rtpSocket, (char*)&VideoPingPayload, sizeof(VideoPingPayload), (struct sockaddr*)&saddr, AddrLen);
         }
         else {
-            sendto(rtpSocket, legacyPingData, sizeof(legacyPingData), 0, (struct sockaddr*)&saddr, AddrLen);
+            ProxyTransportSendUdpTo(rtpSocket, legacyPingData, sizeof(legacyPingData), (struct sockaddr*)&saddr, AddrLen);
         }
 
         PltSleepMsInterruptible(&udpPingThread, 500);
@@ -334,6 +334,11 @@ int startVideoStream(void* rendererContext, int drFlags) {
         VideoCallbacks.cleanup();
         return LastSocketError();
     }
+
+    // Each RTP socket gets its own SOCKS5 UDP association. EasyTier pins an
+    // association to the first client (IP, port), so video/audio/ENet cannot
+    // share one.
+    ProxyTransportOpenUdpAssociation(rtpSocket, &RemoteAddr, VideoPortNumber);
 
     VideoCallbacks.start();
 

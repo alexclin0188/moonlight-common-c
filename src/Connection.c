@@ -142,6 +142,9 @@ void LiStopConnection(void) {
     }
     if (stage == STAGE_PLATFORM_INIT) {
         Limelog("Cleaning up platform...");
+        // 释放 SOCKS5 UDP association 的 control socket（否则每次串流泄漏，
+        // 重试几次后关联表耗尽）。ENet relay 已在 stopControlStream() 里停掉。
+        ProxyTransportShutdown();
         cleanupPlatform();
         stage--;
         Limelog("done\n");
@@ -444,7 +447,13 @@ int LiStartConnection(PSERVER_INFORMATION serverInfo, PSTREAM_CONFIGURATION stre
     }
 
     // Resolve LocalAddr by RemoteAddr.
-    {
+    if (ProxyTransportIsEnabled()) {
+        // The UDP connect below bypasses SOCKS5 and would report the phone's
+        // physical interface. The proxy path binds wildcard instead.
+        memset(&LocalAddr, 0, sizeof(LocalAddr));
+        LocalAddr.ss_family = RemoteAddr.ss_family;
+    }
+    else {
         SOCKADDR_LEN localAddrLen;
         err = getLocalAddressByUdpConnect(&RemoteAddr, AddrLen, RtspPortNumber, &LocalAddr, &localAddrLen);
         if (err != 0) {
@@ -463,7 +472,14 @@ int LiStartConnection(PSERVER_INFORMATION serverInfo, PSTREAM_CONFIGURATION stre
     // If STREAM_CFG_AUTO was requested, determine the streamingRemotely value
     // now that we have resolved the target address and impose the video packet
     // size cap if required.
-    if (StreamConfig.streamingRemotely == STREAM_CFG_AUTO) {
+    if (ProxyTransportIsEnabled()) {
+        StreamConfig.streamingRemotely = STREAM_CFG_REMOTE;
+        if (StreamConfig.packetSize > 1024) {
+            StreamConfig.packetSize = 1024;
+            Limelog("Packet size capped at 1024 bytes for app-proxy streaming\n");
+        }
+    }
+    else if (StreamConfig.streamingRemotely == STREAM_CFG_AUTO) {
         bool isNat64 = isNat64SynthesizedAddress(&RemoteAddr);
 
         // It's possible to have a NAT64 prefix on a ULA or other private range,

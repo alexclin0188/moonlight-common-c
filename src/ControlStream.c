@@ -1953,6 +1953,8 @@ int stopControlStream(void) {
     // This must be set to stop in a timely manner
     LC_ASSERT(ConnectionInterrupted);
 
+    ProxyTransportStopEnetRelay();
+
     if (ctlSock != INVALID_SOCKET) {
         shutdownTcpSocket(ctlSock);
     }
@@ -2097,6 +2099,21 @@ int startControlStream(void) {
 
         enet_address_set_address(&remoteAddress, (struct sockaddr *)&RemoteAddr, AddrLen);
         enet_address_set_port(&remoteAddress, ControlPortNumber);
+
+        Limelog("Control stream: ProxyTransportIsEnabled()=%d\n", (int)ProxyTransportIsEnabled());
+        if (ProxyTransportIsEnabled()) {
+            struct sockaddr_storage relayAddress;
+            unsigned short relayPort = 0;
+            if (ProxyTransportStartEnetRelay(&RemoteAddr, ControlPortNumber,
+                                             &relayAddress, &relayPort) == 0) {
+                enet_address_set_host(&remoteAddress, "127.0.0.1");
+                enet_address_set_port(&remoteAddress, relayPort);
+                Limelog("Control stream using local ENet relay on port %u\n", relayPort);
+            }
+            else {
+                Limelog("Failed to start local ENet relay\n");
+            }
+        }
 
         // Create a client
         client = enet_host_create(RemoteAddr.ss_family,

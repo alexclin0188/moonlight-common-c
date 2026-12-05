@@ -37,6 +37,13 @@ typedef struct _STUN_MESSAGE {
 int LiFindExternalAddressIP4(const char* stunServer, unsigned short stunPort, unsigned int* wanAddr)
 {
     SOCKET sock;
+
+    // In app-proxy mode the host sees the EasyTier virtual address, not the
+    // local WAN address, so STUN would return a meaningless result.
+    if (ProxyTransportIsEnabled()) {
+        return -1;
+    }
+
     struct addrinfo* stunAddrs;
     struct addrinfo hints;
     char stunPortStr[6];
