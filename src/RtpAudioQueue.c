@@ -2,10 +2,11 @@
 
 #include <rs.h>
 
-#if defined(LC_DEBUG) && !defined(LC_FUZZING)
-// This enables FEC validation mode with a synthetic drop
-// and recovered packet checks vs the original input. It
-// is on by default for debug builds.
+// FEC validation mode is an opt-in diagnostic harness. It injects a synthetic
+// packet drop and checks that FEC recovery reproduces the original packet
+// byte-for-byte, so any real packet loss on the link looks like a fatal error
+// in debug builds. Keep it off by default; enable it only in a dedicated test
+// build (-DLC_FEC_SELFTEST, see Android.mk) when changing FEC or transport code.
 //
 // NB: Unlike the video FEC feature of the same name, this
 // is much more restrictive in terms of when the validation
@@ -13,6 +14,7 @@
 // data packets, it requires non-consecutive data packets to
 // trigger the call to completeFecBlock(). Missing or OOO
 // packets will do the job.
+#if defined(LC_DEBUG) && !defined(LC_FUZZING) && defined(LC_FEC_SELFTEST)
 #define FEC_VALIDATION_MODE
 #define FEC_VERBOSE
 #endif
