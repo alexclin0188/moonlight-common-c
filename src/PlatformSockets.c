@@ -1078,7 +1078,16 @@ int ProxyTransportRecvUdp(SOCKET socket, char* buffer, int size, bool useSelect)
     }
     result = (int)recvfrom(socket, (char*)packet, size + 300, 0, NULL, NULL);
     if (result < 0) {
+        int err = LastSocketError();
         free(packet);
+        // A receive timeout must look identical to the non-proxy path, which
+        // reports 0 for these codes (see recvUdpSocket()). Returning the raw
+        // errno makes the video/audio receive threads treat a normal timeout as
+        // a fatal socket error and tear the stream down ("Video Receive:
+        // recvUdpSocket() failed: 11" right after a successful connect).
+        if (err == EWOULDBLOCK || err == EAGAIN || err == EINTR || err == ETIMEDOUT) {
+            return 0;
+        }
         return result;
     }
 
@@ -1224,7 +1233,6 @@ int ProxyTransportStartEnetRelay(const struct sockaddr_storage* target, unsigned
     struct sockaddr_in bindAddress;
     SOCKADDR_LEN bindLength = sizeof(bindAddress);
 
-    (void)port;
     if (!g_proxyEnabled || target == NULL || localAddress == NULL || localPort == NULL) {
         return -1;
     }
@@ -1253,7 +1261,20 @@ int ProxyTransportStartEnetRelay(const struct sockaddr_storage* target, unsigned
         return -1;
     }
 
+    // The caller passes the port out-of-band because `target` (RemoteAddr) only
+    // carries the resolved host: `resolveHostName()` runs getaddrinfo() with a
+    // NULL service, so sin_port stays 0. The relay must stamp the real control
+    // port here, otherwise every relayed datagram is sent with SOCKS5 target
+    // port 0 and the gateway drops it.
     g_relayTarget = *target;
+    if (target->ss_family == AF_INET) {
+        ((struct sockaddr_in*)&g_relayTarget)->sin_port = htons(port);
+    }
+#ifdef AF_INET6
+    else if (target->ss_family == AF_INET6) {
+        ((struct sockaddr_in6*)&g_relayTarget)->sin6_port = htons(port);
+    }
+#endif
     g_relayTargetLen = target->ss_family == AF_INET ? sizeof(struct sockaddr_in) : sizeof(struct sockaddr_in6);
     g_relayClientLen = 0;
     g_relayRunning = true;
@@ -1268,7 +1289,10 @@ int ProxyTransportStartEnetRelay(const struct sockaddr_storage* target, unsigned
     g_relayLocalPort = ntohs(bindAddress.sin_port);
     memcpy(localAddress, &bindAddress, sizeof(bindAddress));
     *localPort = g_relayLocalPort;
-    Limelog("ProxyTransport relay listening on 127.0.0.1:%u\n", *localPort);
+    Limelog("ProxyTransport relay listening on 127.0.0.1:%u -> %s:%u\n",
+            *localPort,
+            target->ss_family == AF_INET ? "ipv4" : "ipv6",
+            (unsigned)port);
     return 0;
 }
 
