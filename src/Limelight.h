@@ -6,6 +6,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -35,6 +36,17 @@ extern "C" {
 #define ENCFLG_VIDEO      0x00000002
 #define ENCFLG_MICROPHONE 0x00000004
 #define ENCFLG_ALL        0xFFFFFFFF
+
+// This is a vprintf-style logging callback that is invoked for any internal
+// log messages. It can be invoked concurrently on multiple threads.
+typedef void(*LiLogMessage)(const char* format, ...);
+
+// This function sets a logging callback to be used for any internal library
+// log messages. If this function isn't called (or a null callback is passed),
+// messages will be printed to stdout.
+//
+// This function must not be called concurrently with other library functions.
+void LiSetLoggingCallback(LiLogMessage logCallback);
 
 // This function returns a string that you SHOULD append to the /launch and /resume
 // query parameter string. This is used to enable certain extended functionality
@@ -148,6 +160,9 @@ void LiInitializeStreamConfiguration(PSTREAM_CONFIGURATION streamConfig);
 #define BUFFER_TYPE_SPS      0x01
 #define BUFFER_TYPE_PPS      0x02
 #define BUFFER_TYPE_VPS      0x03
+// Reserved for PyroWave (see "PyroWave reservations" below). Not produced yet.
+#define BUFFER_TYPE_LOST         0x04
+#define BUFFER_TYPE_RECORD_START 0x05
 
 typedef struct _LENTRY {
     // Pointer to the next entry or NULL if this is the last entry
@@ -287,23 +302,48 @@ typedef struct _DECODE_UNIT {
 
 // Passed in StreamConfiguration.supportedVideoFormats to specify supported codecs
 // and to DecoderRendererSetup() to specify selected codec.
-#define VIDEO_FORMAT_H264            0x0001 // H.264 High Profile
-#define VIDEO_FORMAT_H264_HIGH8_444  0x0004 // H.264 High 4:4:4 8-bit Profile
-#define VIDEO_FORMAT_H265            0x0100 // HEVC Main Profile
-#define VIDEO_FORMAT_H265_MAIN10     0x0200 // HEVC Main10 Profile
-#define VIDEO_FORMAT_H265_REXT8_444  0x0400 // HEVC RExt 4:4:4 8-bit Profile
-#define VIDEO_FORMAT_H265_REXT10_444 0x0800 // HEVC RExt 4:4:4 10-bit Profile
-#define VIDEO_FORMAT_AV1_MAIN8       0x1000 // AV1 Main 8-bit profile
-#define VIDEO_FORMAT_AV1_MAIN10      0x2000 // AV1 Main 10-bit profile
-#define VIDEO_FORMAT_AV1_HIGH8_444   0x4000 // AV1 High 4:4:4 8-bit profile
-#define VIDEO_FORMAT_AV1_HIGH10_444  0x8000 // AV1 High 4:4:4 10-bit profile
+#define VIDEO_FORMAT_H264            0x00000001 // H.264 High Profile
+#define VIDEO_FORMAT_H264_HIGH8_444  0x00000004 // H.264 High 4:4:4 8-bit Profile
+#define VIDEO_FORMAT_H265            0x00000100 // HEVC Main Profile
+#define VIDEO_FORMAT_H265_MAIN10     0x00000200 // HEVC Main10 Profile
+#define VIDEO_FORMAT_H265_REXT8_444  0x00000400 // HEVC RExt 4:4:4 8-bit Profile
+#define VIDEO_FORMAT_H265_REXT10_444 0x00000800 // HEVC RExt 4:4:4 10-bit Profile
+#define VIDEO_FORMAT_AV1_MAIN8       0x00001000 // AV1 Main 8-bit profile
+#define VIDEO_FORMAT_AV1_MAIN10      0x00002000 // AV1 Main 10-bit profile
+#define VIDEO_FORMAT_AV1_HIGH8_444   0x00004000 // AV1 High 4:4:4 8-bit profile
+#define VIDEO_FORMAT_AV1_HIGH10_444  0x00008000 // AV1 High 4:4:4 10-bit profile
+#define VIDEO_FORMAT_MPEG2           0x00010000 // MPEG-2/H.262 video (Sunshine protocol extension)
+#define VIDEO_FORMAT_H263P           0x00040000 // H.263+ video (Sunshine protocol extension)
 
 // Masks for clients to use to match video codecs without profile-specific details.
-#define VIDEO_FORMAT_MASK_H264   0x000F
-#define VIDEO_FORMAT_MASK_H265   0x0F00
-#define VIDEO_FORMAT_MASK_AV1    0xF000
-#define VIDEO_FORMAT_MASK_10BIT  0xAA00
-#define VIDEO_FORMAT_MASK_YUV444 0xCC04
+#define VIDEO_FORMAT_MASK_H264   0x0000000F
+#define VIDEO_FORMAT_MASK_H265   0x00000F00
+#define VIDEO_FORMAT_MASK_AV1    0x0000F000
+#define VIDEO_FORMAT_MASK_MPEG2  0x00010000
+#define VIDEO_FORMAT_MASK_H263P  0x00040000
+#define VIDEO_FORMAT_MASK_10BIT  0x0000AA00
+#define VIDEO_FORMAT_MASK_YUV444 0x0000CC04
+
+// PyroWave reservations (Sunshine protocol extension used by Vibepollo and
+// PyroWave-capable clients). These values are reserved so they aren't reused;
+// this library does not negotiate PyroWave yet.
+//
+// Also reserved on the wire:
+//   x-nv-vqos[0].bitStreamFormat value 100
+//   RTSP DESCRIBE "a=rtpmap:99 PYROWAVE/90000" and "a=x-ss-pyrowave.bitstream:"
+//   RTSP ANNOUNCE "x-ss-video[0].pyrowave*" attributes
+//
+// PyroWave previously used VIDEO_FORMAT 0x010000-0x080000, SCM
+// 0x00800000-0x04000000 and bitStreamFormat 3, which now belong to MPEG-2/H.263+.
+#define VIDEO_FORMAT_PYROWAVE           0x01000000 // 8-bit 4:2:0
+#define VIDEO_FORMAT_PYROWAVE_444       0x02000000 // 8-bit 4:4:4
+#define VIDEO_FORMAT_PYROWAVE_HDR10     0x04000000 // 10-bit 4:2:0
+#define VIDEO_FORMAT_PYROWAVE_HDR10_444 0x08000000 // 10-bit 4:4:4
+#define VIDEO_FORMAT_MASK_PYROWAVE      0x0F000000
+
+// x-ss-video[0].pyrowaveFeatures bits (0x2 was used previously and is not reused)
+#define PYROWAVE_FEATURE_RECORD_FRAMING 0x1
+#define PYROWAVE_FEATURE_COMPRESSION    0x8
 
 // If set in the renderer capabilities field, this flag will cause audio/video data to
 // be submitted directly from the receive thread. This should only be specified if the
@@ -340,6 +380,10 @@ typedef struct _DECODE_UNIT {
 // If set in the video renderer capabilities field, this flag specifies that the renderer
 // supports reference frame invalidation for AV1 streams. This flag is only valid on video renderers.
 #define CAPABILITY_REFERENCE_FRAME_INVALIDATION_AV1 0x40
+
+// If set in the video renderer capabilities field, this flag specifies that the renderer
+// needs to opt-in to intra refresh, some clients (like the Xbox client with NVEnc) needs it
+#define CAPABILITY_INTRA_REFRESH 0x80
 
 // If set in the video renderer capabilities field, this macro specifies that the renderer
 // supports slicing to increase decoding performance. The parameter specifies the desired
@@ -491,22 +535,18 @@ typedef void(*ConnListenerConnectionTerminated)(int errorCode);
 
 // This error is passed to ConnListenerConnectionTerminated() if the stream ends
 // very soon after starting due to a graceful termination from the host. Usually
-// this seems to happen if DRM protected content is on-screen (pre-GFE 3.22), or
-// another issue that prevents the encoder from being able to capture video successfully.
+// this happens if an issue prevents the encoder from being able to capture video
+// successfully.
 #define ML_ERROR_UNEXPECTED_EARLY_TERMINATION -102
 
 // This error is passed to ConnListenerConnectionTerminated() if the stream ends
-// due to a protected content error from the host. This value is supported on GFE 3.22+.
+// due to a protected content error from the host.
 #define ML_ERROR_PROTECTED_CONTENT -103
 
 // This error is passed to ConnListenerConnectionTerminated() if the stream ends
 // due a frame conversion error. This is most commonly due to an incompatible
-// desktop resolution and streaming resolution with HDR enabled. This value is
-// supported on GFE 3.22+.
+// desktop resolution and streaming resolution with HDR enabled.
 #define ML_ERROR_FRAME_CONVERSION -104
-
-// This callback is invoked to log debug message
-typedef void(*ConnListenerLogMessage)(const char* format, ...);
 
 // This callback is invoked to rumble a gamepad. The rumble effect values
 // set in this callback are expected to persist until a future call sets a
@@ -568,7 +608,6 @@ typedef struct _CONNECTION_LISTENER_CALLBACKS {
     ConnListenerStageFailed stageFailed;
     ConnListenerConnectionStarted connectionStarted;
     ConnListenerConnectionTerminated connectionTerminated;
-    ConnListenerLogMessage logMessage;
     ConnListenerRumble rumble;
     ConnListenerConnectionStatusUpdate connectionStatusUpdate;
     ConnListenerSetHdrMode setHdrMode;
@@ -594,11 +633,22 @@ void LiInitializeConnectionCallbacks(PCONNECTION_LISTENER_CALLBACKS clCallbacks)
 #define SCM_HEVC_REXT10_444 0x00100000 // Sunshine extension
 #define SCM_AV1_HIGH8_444   0x00200000 // Sunshine extension
 #define SCM_AV1_HIGH10_444  0x00400000 // Sunshine extension
+#define SCM_MPEG2           0x00800000 // Sunshine protocol extension
+#define SCM_H263P           0x02000000 // Sunshine protocol extension
+// Reserved for PyroWave (bits 27-30). Bit 31 is left unused because clients
+// parse ServerCodecModeSupport into a signed int.
+#define SCM_PYROWAVE           0x08000000
+#define SCM_PYROWAVE_444       0x10000000
+#define SCM_PYROWAVE_HDR10     0x20000000
+#define SCM_PYROWAVE_HDR10_444 0x40000000
 
 // SCM masks to identify various codec capabilities
 #define SCM_MASK_H264   (SCM_H264 | SCM_H264_HIGH8_444)
 #define SCM_MASK_HEVC   (SCM_HEVC | SCM_HEVC_MAIN10 | SCM_HEVC_REXT8_444 | SCM_HEVC_REXT10_444)
 #define SCM_MASK_AV1    (SCM_AV1_MAIN8 | SCM_AV1_MAIN10 | SCM_AV1_HIGH8_444 | SCM_AV1_HIGH10_444)
+#define SCM_MASK_MPEG2  SCM_MPEG2
+#define SCM_MASK_H263P  SCM_H263P
+#define SCM_MASK_PYROWAVE (SCM_PYROWAVE | SCM_PYROWAVE_444 | SCM_PYROWAVE_HDR10 | SCM_PYROWAVE_HDR10_444)
 #define SCM_MASK_10BIT  (SCM_HEVC_MAIN10 | SCM_HEVC_REXT10_444 | SCM_AV1_MAIN10 | SCM_AV1_HIGH10_444)
 #define SCM_MASK_YUV444 (SCM_H264_HIGH8_444 | SCM_HEVC_REXT8_444 | SCM_HEVC_REXT10_444 | SCM_AV1_HIGH8_444 | SCM_AV1_HIGH10_444)
 
@@ -645,8 +695,7 @@ void LiInterruptConnection(void);
 const char* LiGetStageName(int stage);
 
 // This function returns an estimate of the current RTT to the host PC obtained via ENet
-// protocol statistics. This function will fail if the current GFE version does not use
-// ENet for the control stream (very old versions), or if the ENet peer is not connected.
+// protocol statistics. This function will fail if the ENet peer is not connected.
 // This function may only be called between LiStartConnection() and LiStopConnection().
 bool LiGetEstimatedRttInfo(uint32_t* estimatedRtt, uint32_t* estimatedRttVariance);
 
@@ -654,8 +703,6 @@ bool LiGetEstimatedRttInfo(uint32_t* estimatedRtt, uint32_t* estimatedRttVarianc
 int LiSendMouseMoveEvent(short deltaX, short deltaY);
 
 // This function queues a mouse position update event to be sent to the remote server.
-// This functionality is only reliably supported on GFE 3.20 or later. Earlier versions
-// may not position the mouse correctly.
 //
 // Absolute mouse motion doesn't work in many games, so this mode should not be the default
 // for mice when streaming. It may be desirable as the default touchscreen behavior when
@@ -775,12 +822,17 @@ int LiSendMouseButtonEvent(char action, int button);
 // This function queues a keyboard event to be sent to the remote server.
 // Key codes are Win32 Virtual Key (VK) codes and interpreted as keys on
 // a US English layout.
+//
+// MODIFIER_EXTENDED indicates an extended key (0xE0 scancode prefix).
+// This is required to distinguish between certain keys like Enter
+// and Numpad Enter that share the same VK code.
 #define KEY_ACTION_DOWN 0x03
 #define KEY_ACTION_UP 0x04
 #define MODIFIER_SHIFT 0x01
 #define MODIFIER_CTRL 0x02
 #define MODIFIER_ALT 0x04
 #define MODIFIER_META 0x08
+#define MODIFIER_EXTENDED 0x10
 int LiSendKeyboardEvent(short keyCode, char keyAction, char modifiers);
 
 // Similar to LiSendKeyboardEvent() but allows the client to inform the host that
@@ -824,8 +876,7 @@ int LiSendControllerEvent(int buttonFlags, unsigned char leftTrigger, unsigned c
 
 // This function queues a controller event to be sent to the remote server. The controllerNumber
 // parameter is a zero-based index of which controller this event corresponds to. The largest legal
-// controller number is 3 for GFE hosts and 15 for Sunshine hosts. On generation 3 servers (GFE 2.1.x),
-// these will be sent as controller 0 regardless of the controllerNumber parameter.
+// controller number is 3 for GFE hosts and 15 for Sunshine hosts.
 //
 // The activeGamepadMask parameter is a bitfield with bits set for each controller present.
 // On GFE, activeGamepadMask is limited to a maximum of 4 bits (0xF).
@@ -838,7 +889,7 @@ int LiSendControllerEvent(int buttonFlags, unsigned char leftTrigger, unsigned c
 //
 // To indicate removal of a gamepad, send an empty event with the controller number set to the
 // removed controller and the bit of the removed controller cleared in the active gamepad mask.
-int LiSendMultiControllerEvent(short controllerNumber, short activeGamepadMask,
+int LiSendMultiControllerEvent(uint8_t controllerNumber, uint16_t activeGamepadMask,
     int buttonFlags, unsigned char leftTrigger, unsigned char rightTrigger,
     short leftStickX, short leftStickY, short rightStickX, short rightStickY);
 
@@ -977,8 +1028,7 @@ int LiGetPendingAudioFrames(void);
 // negotiated audio frame duration.
 int LiGetPendingAudioDuration(void);
 
-// Returns a pointer to a struct containing various statistics about the RTP audio stream.
-// The data should be considered read-only and must not be modified.
+// Populates a caller-supplied struct containing various statistics about the RTP audio stream.
 typedef struct _RTP_AUDIO_STATS {
     uint32_t packetCountAudio;         // total audio packets
     uint32_t packetCountFec;           // total packets of type FEC
@@ -987,12 +1037,12 @@ typedef struct _RTP_AUDIO_STATS {
     uint32_t packetCountOOS;           // out-of-sequence packets
     uint32_t packetCountInvalid;       // corrupted packets, etc
     uint32_t packetCountFecInvalid;    // invalid FEC packet
+    uint32_t byteCountReceived;        // total bytes received (audio and FEC, with RTP headers); wraps around
 } RTP_AUDIO_STATS, *PRTP_AUDIO_STATS;
 
-const RTP_AUDIO_STATS* LiGetRTPAudioStats(void);
+void LiGetRTPAudioStats(PRTP_AUDIO_STATS stats);
 
-// Returns a pointer to a struct containing various statistics about the RTP video stream.
-// The data should be considered read-only and must not be modified.
+// Populates a caller-supplied struct containing various statistics about the RTP video stream.
 // Right now this is mainly used to track total video and FEC packets, as there are
 // many video stats already implemented at a higher level in moonlight-qt.
 typedef struct _RTP_VIDEO_STATS {
@@ -1003,9 +1053,10 @@ typedef struct _RTP_VIDEO_STATS {
     uint32_t packetCountOOS;           // out-of-sequence packets
     uint32_t packetCountInvalid;       // corrupted packets, etc
     uint32_t packetCountFecInvalid;    // invalid FEC packet
+    uint32_t byteCountReceived;        // total bytes received (video and FEC, with RTP headers); wraps around
 } RTP_VIDEO_STATS, *PRTP_VIDEO_STATS;
 
-const RTP_VIDEO_STATS* LiGetRTPVideoStats(void);
+void LiGetRTPVideoStats(PRTP_VIDEO_STATS stats);
 
 // Port index flags for use with LiGetPortFromPortFlagIndex() and LiGetProtocolFromPortFlagIndex()
 #define ML_PORT_INDEX_TCP_47984 0
@@ -1068,7 +1119,6 @@ unsigned int LiTestClientConnectivity(const char* testServer, unsigned short ref
 typedef void* VIDEO_FRAME_HANDLE;
 bool LiWaitForNextVideoFrame(VIDEO_FRAME_HANDLE* frameHandle, PDECODE_UNIT* decodeUnit);
 bool LiPollNextVideoFrame(VIDEO_FRAME_HANDLE* frameHandle, PDECODE_UNIT* decodeUnit);
-bool LiPeekNextVideoFrame(PDECODE_UNIT* decodeUnit);
 void LiWakeWaitForVideoFrame(void);
 void LiCompleteVideoFrame(VIDEO_FRAME_HANDLE handle, int drStatus);
 
@@ -1130,6 +1180,230 @@ int LiGetNegotiatedAudioCodec(void);
 // Returns the audio bitrate (bps) negotiated for AC3/E-AC3 sessions, or 0 when
 // audioCodec == AUDIO_CODEC_OPUS. Valid only after AudioRendererInit.
 int LiGetNegotiatedAudioBitrate(void);
+
+// This function returns a pairing PIN string. It must be freed by calling LiFreePairingPin().
+char* LiGeneratePairingPin(void);
+void LiFreePairingPin(char* pin);
+
+typedef struct _CLIENT_KEYPAIR {
+    const char* clientCertPem;
+    const char* clientKeyPem;
+} CLIENT_KEYPAIR, *PCLIENT_KEYPAIR;
+
+typedef struct _CLIENT_KEYPAIR_CONFIG {
+    // Optional; defaults to "RSA". Supported values include "RSA", "EC"/"ECDSA",
+    // or any OpenSSL 3.0+ EVP_PKEY_Q_keygen algorithm name (e.g., "ED25519",
+    // "ML-DSA-65" on OpenSSL 3.5+).
+    //
+    // When compiled with OpenSSL 4.0 and later, ML-DSA private keys default to
+    // the more compatible "seed" form. OpenSSL 3.x will write keys in "both"
+    // form which some cryptography libraries will reject.
+    const char* algorithm;
+
+    // Optional; key size in bits for "RSA" (defaults to "4096"), or curve name
+    // for "EC"/"ECDSA" (defaults to "P-384"). Must be NULL for algorithms that
+    // do not accept a parameter.
+    const char* parameter;
+
+    // Optional; Subject/Issuer Common Name (UTF-8, max 64 characters per RFC 5280).
+    // Defaults to "NVIDIA GameStream Client" if NULL or empty.
+    const char* commonName;
+
+    // Optional; certificate validity period in days from the current time. Defaults to
+    // 7300 (20 years) if 0. notBefore is backdated by 2 days to tolerate timezone/RTC skew,
+    // so total certificate span is validityDays + 2 days.
+    uint32_t validityDays;
+} CLIENT_KEYPAIR_CONFIG, *PCLIENT_KEYPAIR_CONFIG;
+
+// This function generates an RFC 5280-compliant self-signed X.509v3 client
+// certificate and private key PEM pair. Pass NULL (or a zero-initialized config)
+// to use all defaults (RSA-4096, CN="NVIDIA GameStream Client", 20-year validity).
+//
+// GeForce Experience only supports pairing with RSA-2048 client certificates,
+// so the default must be overridden using an explicit CLIENT_KEYPAIR_CONFIG
+// specifying RSA-2048 to support pairing with those legacy hosts.
+//
+// Returns NULL if any specified config option is invalid or unsupported.
+// The returned keypair must be freed by calling LiFreeClientKeyPair().
+PCLIENT_KEYPAIR LiGenerateClientKeyPair(const CLIENT_KEYPAIR_CONFIG* config);
+void LiFreeClientKeyPair(PCLIENT_KEYPAIR keyPair);
+
+typedef struct _PAIRING_CONTEXT PAIRING_CONTEXT, *PPAIRING_CONTEXT;
+
+typedef struct _PAIRING_CONFIG {
+    const char* pin;
+    const char* clientCertPem;
+    const char* clientKeyPem;
+
+    const char* uniqueId;         // Optional; must be alphanumeric if provided
+    // Optional; falls back to the default device name if omitted or not URL-safe ASCII
+    const char* clientDeviceName;
+
+    // Optional; if provided, skips the initial /serverinfo request.
+    // Skipping /serverinfo also skips GFE MJOLNIR detection, so callers providing
+    // appVersion must pass the appropriate uniqueId for GFE vs Sunshine.
+    const char* appVersion;
+
+    // Optional server identity verification.
+    // If expectedServerId is provided, pairing verifies that the server's
+    // plaincert matches expectedServerId immediately upon receiving it
+    // (aborting with /unpair and LI_PS_SERVER_ID_MISMATCH if it does not).
+    // serverAddress and httpsPort are required if expectedServerId is a
+    // CA-issued server ID (LI_SID_PREFIX_CA).
+    const char* expectedServerId;
+    const char* serverAddress;
+    uint16_t httpsPort;
+} PAIRING_CONFIG, *PPAIRING_CONFIG;
+
+PPAIRING_CONTEXT LiAllocatePairingContext(const PAIRING_CONFIG* config);
+void LiFreePairingContext(PPAIRING_CONTEXT ctx);
+
+typedef struct _HTTP_REQUEST_DATA {
+    // Relative request path including leading '/' (e.g., "/serverinfo", "/pair", "/unpair")
+    const char* path;
+
+    // URL-encoded query string without leading '?' (may be NULL if empty)
+    const char* query;
+
+    // If true, send over HTTPS to the host's HTTPS port using mTLS. If
+    // unverifiedCertPem is non-NULL, temporarily pin it for TLS verification
+    // of the request; if NULL (CA-issued cert), enforce standard OS CA and
+    // hostname validation instead. If false, send over HTTP to the host's
+    // HTTP port.
+    bool useHttps;
+
+    // When populated on an HTTPS request (useHttps == true), the client
+    // should temporarily pin this self-signed cert for TLS verification of
+    // the request. It should NOT permanently trust this cert until pairing
+    // completes with LI_PS_OK.
+    //
+    // When NULL on an HTTPS request (CA-issued cert), the client should
+    // enforce full OS CA and hostname validation and must NOT pin a server
+    // certificate when pairing completes.
+    //
+    // For all HTTPS requests, the client must also present its own
+    // client certificate and private key (mTLS).
+    const char* unverifiedCertPem;
+
+    // Request timeout in milliseconds (0 indicates no timeout, e.g.
+    // while waiting for user PIN entry on the host).
+    uint32_t timeoutMs;
+
+    // HTTP POST if postBody is populated, otherwise HTTP GET
+    const char* contentType;
+    const uint8_t* postBody;
+    size_t postBodyLength;
+} HTTP_REQUEST_DATA, *PHTTP_REQUEST_DATA;
+
+// Negative status values are terminal
+#define LI_PS_OK                   0
+#define LI_PS_SEND_REQ             1
+#define LI_PS_FAILED              -1
+#define LI_PS_INCORRECT_PIN       -2
+#define LI_PS_CRYPTO_ERROR        -3
+#define LI_PS_INVALID_RESP        -4
+#define LI_PS_MISSING_RESP        -5
+#define LI_PS_ALREADY_IN_PROGRESS -6
+#define LI_PS_SERVER_ERROR        -7
+#define LI_PS_SERVER_ID_MISMATCH  -8
+
+// This function runs the pairing state machine.
+//
+// It should be invoked until it returns LI_PS_OK or a negative error status.
+//
+// When LI_PS_SEND_REQ is returned, nextRequest is populated with an HTTP
+// request that must be sent to the host. When nextRequest is no longer
+// needed, it must be freed with LiFreeHttpRequestData(). The body of the
+// previous response (if any) should be passed as prevBody/prevBodyLength.
+//
+// If a request fails due to a transport/network error or mid-session
+// cancellation, callers should pass NULL, 0 as prevBody, prevBodyLength
+// (which emits an /unpair cleanup request if pairing has already started on
+// the host, or returns LI_PS_MISSING_RESP directly). Transport errors on
+// /unpair cleanup requests can be ignored by calling LiNextPairingStep() with
+// NULL, 0 to obtain the terminal status.
+int LiNextPairingStep(PPAIRING_CONTEXT ctx, PHTTP_REQUEST_DATA* nextRequest, const uint8_t* prevBody, size_t prevBodyLength);
+
+void LiFreeHttpRequestData(PHTTP_REQUEST_DATA data);
+
+// Status codes returned by LiFetchServerIdentity() and LiComputeServerIdentityFromCert().
+// Non-negative values indicate success (*identity is populated and must be
+// freed with LiFreeServerIdentity()). Negative values indicate failure.
+#define LI_SID_OK              0  // Single self-signed cert; serverId is "spki-" + SHA-256 hex of SPKI
+#define LI_SID_VERIFY_TRUST    1  // CA-issued cert; caller must verify CA trust before persisting serverId ("ca-" + SHA-256 hex)
+#define LI_SID_FAILED         -1  // Invalid arguments, allocation failure, or unsupported crypto backend
+#define LI_SID_CONNECT_FAILED -2  // DNS resolution or TCP connect failed or timed out
+#define LI_SID_TLS_FAILED     -3  // TLS handshake failed or timed out
+#define LI_SID_CRYPTO_ERROR   -4  // Certificate inspection or hashing failed
+#define LI_SID_HOST_MISMATCH  -5  // CA-issued certificate SAN/subject does not match the provided address
+
+#define LI_SID_PREFIX_SPKI "spki-"
+#define LI_SID_PREFIX_CA   "ca-"
+
+typedef struct _SERVER_IDENTITY {
+    // Deterministic local ID string for indexing this host:
+    // - On LI_SID_OK (single self-signed leaf cert): LI_SID_PREFIX_SPKI followed
+    //   by the lowercase hex SHA-256 of the leaf certificate's DER-encoded
+    //   SubjectPublicKeyInfo.
+    // - On LI_SID_VERIFY_TRUST (CA-issued cert): LI_SID_PREFIX_CA followed by
+    //   the lowercase hex SHA-256 derived from the canonicalized server address
+    //   and HTTPS port.
+    const char* serverId;
+
+    // PEM-encoded certificate chain presented by the server (leaf certificate
+    // first, followed by any intermediate certificates). On LI_SID_VERIFY_TRUST,
+    // the caller must verify this chain against its platform/OS CA trust store
+    // and target address before persisting or trusting serverId.
+    const char* peerCertChainPem;
+} SERVER_IDENTITY, *PSERVER_IDENTITY;
+
+typedef struct _SERVER_IDENTITY_CONFIG {
+    // Unbracketed server IP address (IPv4 or IPv6 literal) or DNS hostname.
+    const char* address;
+
+    // Server HTTPS port (from /serverinfo HttpsPort).
+    uint16_t httpsPort;
+
+    // Total timeout in milliseconds for TCP connect and TLS handshake (0 = 5000 ms).
+    uint32_t timeoutMs;
+
+    // Required PEM-encoded client certificate (or chain) and matching private key
+    // to present if the server requests mTLS client authentication.
+    const char* clientCertPem;
+    const char* clientKeyPem;
+} SERVER_IDENTITY_CONFIG, *PSERVER_IDENTITY_CONFIG;
+
+// Connects to the server's HTTPS port, completes a TLS handshake to prove the
+// server possesses the private key for its leaf certificate, and computes a
+// deterministic local ID string for indexing the host.
+//
+// This function does NOT validate CA trust. On LI_SID_VERIFY_TRUST, the caller
+// must validate identity->peerCertChainPem against its CA trust store and the
+// server address before persisting identity->serverId.
+//
+// This function is thread-safe. On non-negative return, *identity must be freed
+// by calling LiFreeServerIdentity().
+int LiFetchServerIdentity(const SERVER_IDENTITY_CONFIG* config, PSERVER_IDENTITY* identity);
+
+// Computes a SERVER_IDENTITY offline from a PEM-encoded server certificate
+// (or certificate chain, leaf certificate first) without opening a network
+// connection. Useful for migrating previously pinned server certificates or
+// verifying that a pairing certificate matches a discovered server identity.
+//
+// - certChainPem: required; PEM-encoded leaf certificate (and optional intermediates).
+// - address: optional; required if the certificate is CA-issued (may be NULL
+//   when only self-signed certificates are expected).
+// - httpsPort: optional; required if the certificate is CA-issued (may be 0
+//   when only self-signed certificates are expected).
+// - identity: receives the allocated SERVER_IDENTITY on non-negative return.
+//
+// Returns LI_SID_OK for a single self-signed cert, LI_SID_VERIFY_TRUST for a
+// CA-issued cert (when address and httpsPort are provided), or a negative
+// LI_SID_* error code. On non-negative return, *identity must be freed by
+// calling LiFreeServerIdentity().
+int LiComputeServerIdentityFromCert(const char* certChainPem, const char* address, uint16_t httpsPort, PSERVER_IDENTITY* identity);
+
+void LiFreeServerIdentity(PSERVER_IDENTITY identity);
 
 #ifdef __cplusplus
 }

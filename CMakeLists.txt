@@ -39,7 +39,7 @@ endif()
 target_link_libraries(moonlight-common-c PRIVATE enet)
 
 if(MSVC)
-  target_compile_options(moonlight-common-c PRIVATE /W3 /wd4100 /wd4232 /wd5105 /WX)
+  target_compile_options(moonlight-common-c PRIVATE /W3 /wd4100 /wd4232 /wd5105 /WX /experimental:c11atomics)
   target_link_libraries(moonlight-common-c PRIVATE ws2_32.lib winmm.lib)
 elseif(MINGW)
   target_link_libraries(moonlight-common-c PRIVATE -lws2_32 -lwinmm)
@@ -61,9 +61,17 @@ if (USE_MBEDTLS)
     target_link_libraries(moonlight-common-c PRIVATE mbedcrypto)
   endif()
 else()
-  find_package(OpenSSL 1.0.2 REQUIRED)
-  target_link_libraries(moonlight-common-c PRIVATE ${OPENSSL_CRYPTO_LIBRARY})
+  find_package(OpenSSL 1.1.1 REQUIRED)
+  target_link_libraries(moonlight-common-c PRIVATE ${OPENSSL_SSL_LIBRARY} ${OPENSSL_CRYPTO_LIBRARY})
   target_include_directories(moonlight-common-c SYSTEM PRIVATE ${OPENSSL_INCLUDE_DIR})
+endif()
+
+find_package(EXPAT REQUIRED)
+if (TARGET EXPAT::EXPAT)
+  target_link_libraries(moonlight-common-c PRIVATE EXPAT::EXPAT)
+else()
+  target_link_libraries(moonlight-common-c PRIVATE ${EXPAT_LIBRARIES})
+  target_include_directories(moonlight-common-c SYSTEM PRIVATE ${EXPAT_INCLUDE_DIRS})
 endif()
 
 if("${BUILD_TYPE}" STREQUAL "XDEBUG")
@@ -76,36 +84,6 @@ else()
   if(CMAKE_C_COMPILER_ID STREQUAL "GNU")
     target_compile_options(moonlight-common-c PRIVATE -Wno-maybe-uninitialized)
   endif()
-endif()
-
-if (NOT(MSVC OR APPLE))
-  include(CheckLibraryExists)
-  CHECK_LIBRARY_EXISTS(rt clock_gettime "" HAVE_CLOCK_GETTIME)
-
-  if (NOT HAVE_CLOCK_GETTIME)
-    set(CMAKE_EXTRA_INCLUDE_FILES time.h)
-    CHECK_FUNCTION_EXISTS(clock_gettime HAVE_CLOCK_GETTIME)
-    SET(CMAKE_EXTRA_INCLUDE_FILES)
-  endif()
-
-  foreach(clock CLOCK_MONOTONIC CLOCK_MONOTONIC_RAW)
-    message(STATUS "Testing whether ${clock} can be used")
-    CHECK_CXX_SOURCE_COMPILES(
-"#define _POSIX_C_SOURCE 200112L
-#include <time.h>
-int main ()
-{
-  struct timespec ts[1];
-  clock_gettime (${clock}, ts);
-  return 0;
-}" HAVE_${clock})
-    if(HAVE_${clock})
-    message(STATUS "Testing whether ${clock} can be used -- Success")
-    else()
-    message(STATUS "Testing whether ${clock} can be used -- Failed")
-    endif()
-  endforeach()
-
 endif()
 
 target_include_directories(moonlight-common-c SYSTEM PUBLIC src)

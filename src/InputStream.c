@@ -1,12 +1,8 @@
 #include "Limelight-internal.h"
 
-static SOCKET inputSock = INVALID_SOCKET;
-static unsigned char currentAesIv[16];
-static bool initialized;
-static bool encryptedControlStream;
+static atomic_bool initialized;
 static bool needsBatchedScroll;
 static int batchedScrollDelta;
-static PPLT_CRYPTO_CONTEXT cryptoContext;
 
 static LINKED_BLOCKING_QUEUE packetQueue;
 static LINKED_BLOCKING_QUEUE packetHolderFreeList;
@@ -22,11 +18,9 @@ static float absCurrentPosY;
 #define MAX_MOTION_EVENTS 2
 
 static uint8_t currentPenButtonState;
+static uint8_t currentPenToolType;
 
 #define CLAMP(val, min, max) (((val) < (min)) ? (min) : (((val) > (max)) ? (max) : (val)))
-
-#define MAX_INPUT_PACKET_SIZE 128
-#define INPUT_STREAM_TIMEOUT_SEC 10
 
 #define MAX_QUEUED_INPUT_PACKETS 150
 
@@ -52,6 +46,9 @@ typedef struct _PACKET_HOLDER {
     uint32_t enetPacketFlags;
     uint8_t channelId;
 
+    int relMouseDeltaX;
+    int relMouseDeltaY;
+
     // The union must be the last member since we abuse the NV_UNICODE_PACKET
     // text field to store variable length data which gets split before being
     // sent to the host.
@@ -61,7 +58,6 @@ typedef struct _PACKET_HOLDER {
         NV_REL_MOUSE_MOVE_PACKET mouseMoveRel;
         NV_ABS_MOUSE_MOVE_PACKET mouseMoveAbs;
         NV_MOUSE_BUTTON_PACKET mouseButton;
-        NV_CONTROLLER_PACKET controller;
         NV_MULTI_CONTROLLER_PACKET multiController;
         NV_SCROLL_PACKET scroll;
         SS_HSCROLL_PACKET hscroll;
@@ -78,49 +74,35 @@ typedef struct _PACKET_HOLDER {
 
 static PLT_MUTEX batchedInputMutex;
 static PPACKET_HOLDER currentQueuedControllerPacket[MAX_GAMEPADS];
+static PPACKET_HOLDER currentQueuedRelativeMousePacket;
+static PPACKET_HOLDER currentQueuedAbsoluteMousePacket;
 static struct {
     float x, y, z;
     bool dirty; // Update ready to send (queued packet holder in packetQueue)
 } currentGamepadSensorState[MAX_GAMEPADS][MAX_MOTION_EVENTS];
-static struct {
-    int deltaX, deltaY;
-    bool dirty; // Update ready to send (queued packet holder in packetQueue)
-} currentRelativeMouseState;
-static struct {
-    int x, y;
-    int width, height;
-    bool dirty; // Update ready to send (queued packet holder in packetQueue)
-} currentAbsoluteMouseState;
 
 // Initializes the input stream
 int initializeInputStream(void) {
-    memcpy(currentAesIv, StreamConfig.remoteInputAesIv, sizeof(currentAesIv));
-
     // Set a high maximum queue size limit to ensure input isn't dropped
     // while the input send thread is blocked for short periods.
     LbqInitializeLinkedBlockingQueue(&packetQueue, MAX_QUEUED_INPUT_PACKETS);
     LbqInitializeLinkedBlockingQueue(&packetHolderFreeList, MAX_QUEUED_INPUT_PACKETS);
 
-    cryptoContext = PltCreateCryptoContext();
-    encryptedControlStream = APP_VERSION_AT_LEAST(7, 1, 431);
-
-    // FIXME: Unsure if this is exactly right, but it's probably good enough.
-    //
-    // GFE 3.13.1.30 is not using NVVHCI for mouse/keyboard (and is confirmed unaffected)
-    // GFE 3.15.0.164 seems to be the first release using NVVHCI for mouse/keyboard
-    //
-    // Sunshine also uses SendInput() so it's not affected either.
-    needsBatchedScroll = APP_VERSION_AT_LEAST(7, 1, 409) && !IS_SUNSHINE();
+    // GFE hosts using NVVHCI for mouse/keyboard require batched scroll events.
+    // Sunshine uses SendInput() so it's not affected.
+    needsBatchedScroll = !IS_SUNSHINE();
     batchedScrollDelta = 0;
 
     currentPenButtonState = 0;
+    currentPenToolType = 0;
 
     // Start with the virtual mouse centered
     absCurrentPosX = absCurrentPosY = 0.5f;
 
+    memset(currentQueuedControllerPacket, 0, sizeof(currentQueuedControllerPacket));
+    currentQueuedRelativeMousePacket = NULL;
+    currentQueuedAbsoluteMousePacket = NULL;
     memset(currentGamepadSensorState, 0, sizeof(currentGamepadSensorState));
-    memset(&currentRelativeMouseState, 0, sizeof(currentRelativeMouseState));
-    memset(&currentAbsoluteMouseState, 0, sizeof(currentAbsoluteMouseState));
     PltCreateMutex(&batchedInputMutex);
 
     return 0;
@@ -129,8 +111,6 @@ int initializeInputStream(void) {
 // Destroys and cleans up the input stream
 void destroyInputStream(void) {
     PLINKED_BLOCKING_QUEUE_ENTRY entry, nextEntry;
-
-    PltDestroyCryptoContext(cryptoContext);
 
     entry = LbqDestroyLinkedBlockingQueue(&packetQueue);
 
@@ -154,60 +134,32 @@ void destroyInputStream(void) {
         entry = nextEntry;
     }
 
+    memset(currentQueuedControllerPacket, 0, sizeof(currentQueuedControllerPacket));
+    currentQueuedRelativeMousePacket = NULL;
+    currentQueuedAbsoluteMousePacket = NULL;
     PltDeleteMutex(&batchedInputMutex);
-}
-
-static int encryptData(unsigned char* plaintext, int plaintextLen,
-                       unsigned char* ciphertext, int* ciphertextLen) {
-    // Starting in Gen 7, AES GCM is used for encryption
-    if (AppVersionQuad[0] >= 7) {
-        if (!PltEncryptMessage(cryptoContext, ALGORITHM_AES_GCM, 0,
-                               (unsigned char*)StreamConfig.remoteInputAesKey, sizeof(StreamConfig.remoteInputAesKey),
-                               currentAesIv, sizeof(currentAesIv),
-                               ciphertext, 16,
-                               plaintext, plaintextLen,
-                               &ciphertext[16], ciphertextLen)) {
-            return -1;
-        }
-
-        // Increment the ciphertextLen to account for the tag
-        *ciphertextLen += 16;
-        return 0;
-    }
-    else {
-        // PKCS7 padding may need to be added in-place, so we must copy this into a buffer
-        // that can safely be modified.
-        unsigned char paddedData[ROUND_TO_PKCS7_PADDED_LEN(MAX_INPUT_PACKET_SIZE)];
-
-        memcpy(paddedData, plaintext, plaintextLen);
-
-        // Prior to Gen 7, 128-bit AES CBC is used for encryption with each message padded
-        // to the block size to ensure messages are not delayed within the cipher.
-        return PltEncryptMessage(cryptoContext, ALGORITHM_AES_CBC, CIPHER_FLAG_PAD_TO_BLOCK_SIZE,
-                                 (unsigned char*)StreamConfig.remoteInputAesKey, sizeof(StreamConfig.remoteInputAesKey),
-                                 currentAesIv, sizeof(currentAesIv),
-                                 NULL, 0,
-                                 paddedData, plaintextLen,
-                                 ciphertext, ciphertextLen) ? 0 : -1;
-    }
 }
 
 static void freePacketHolder(PPACKET_HOLDER holder) {
     LC_ASSERT(holder->packet.header.size != 0);
 
     // Place the packet holder back into the free list if it's a standard size entry
-    if (PACKET_SIZE(holder) > (int)sizeof(*holder) || LbqOfferQueueItem(&packetHolderFreeList, holder, &holder->entry) != LBQ_SUCCESS) {
+    if (PACKET_SIZE(holder) > sizeof(*holder) || LbqOfferQueueItem(&packetHolderFreeList, holder, &holder->entry) != LBQ_SUCCESS) {
         free(holder);
     }
 }
 
-static PPACKET_HOLDER allocatePacketHolder(int extraLength) {
+static PPACKET_HOLDER allocatePacketHolder(size_t extraLength) {
     PPACKET_HOLDER holder;
     int err;
 
     // If we're using an extended packet holder, we can't satisfy
     // this allocation from the packet holder free list.
     if (extraLength > 0) {
+        if (extraLength > SIZE_MAX - sizeof(*holder)) {
+            return NULL;
+        }
+
         // We over-allocate here a bit since we're always adding sizeof(*holder),
         // but this is on purpose. It allows us assume we have a full holder even
         // if packetLength < sizeof(*holder) and put this allocation into the free
@@ -233,74 +185,19 @@ static PPACKET_HOLDER allocatePacketHolder(int extraLength) {
 }
 
 static bool sendInputPacket(PPACKET_HOLDER holder, bool moreData) {
-    SOCK_RET err;
+    int err;
 
-    // On GFE 3.22, the entire control stream is encrypted (and support for separate RI encrypted)
-    // has been removed. We send the plaintext packet through and the control stream code will do
-    // the encryption.
-    if (encryptedControlStream) {
-        err = (SOCK_RET)sendInputPacketOnControlStream((unsigned char*)&holder->packet,
-                                                        PACKET_SIZE(holder),
-                                                        holder->channelId,
-                                                        holder->enetPacketFlags,
-                                                        moreData);
-        if (err < 0) {
-            Limelog("Input: sendInputPacketOnControlStream() failed: %d\n", (int) err);
-            ListenerCallbacks.connectionTerminated(err);
-            return false;
-        }
-    }
-    else {
-        char encryptedBuffer[MAX_INPUT_PACKET_SIZE];
-        uint32_t encryptedSize;
-        uint32_t encryptedLengthPrefix;
-
-        // Encrypt the message into the output buffer while leaving room for the length
-        encryptedSize = sizeof(encryptedBuffer) - sizeof(encryptedLengthPrefix);
-        err = encryptData((unsigned char*)&holder->packet, PACKET_SIZE(holder),
-            (unsigned char*)&encryptedBuffer[sizeof(encryptedLengthPrefix)], (int*)&encryptedSize);
-        if (err != 0) {
-            Limelog("Input: Encryption failed: %d\n", (int)err);
-            ListenerCallbacks.connectionTerminated(err);
-            return false;
-        }
-
-        // Prepend the length to the message
-        encryptedLengthPrefix = BE32(encryptedSize);
-        memcpy(&encryptedBuffer[0], &encryptedLengthPrefix, sizeof(encryptedLengthPrefix));
-
-        if (AppVersionQuad[0] < 5) {
-            // Send the encrypted payload
-            err = send(inputSock, (const char*) encryptedBuffer,
-                (int) (encryptedSize + sizeof(encryptedLengthPrefix)), 0);
-            if (err <= 0) {
-                Limelog("Input: send() failed: %d\n", (int) LastSocketError());
-                ListenerCallbacks.connectionTerminated(LastSocketFail());
-                return false;
-            }
-        }
-        else {
-            // For reasons that I can't understand, NVIDIA decides to use the last 16
-            // bytes of ciphertext in the most recent game controller packet as the IV for
-            // future encryption. I think it may be a buffer overrun on their end but we'll have
-            // to mimic it to work correctly.
-            if (AppVersionQuad[0] >= 7 && encryptedSize >= 16 + sizeof(currentAesIv)) {
-                memcpy(currentAesIv,
-                       &encryptedBuffer[4 + encryptedSize - sizeof(currentAesIv)],
-                       sizeof(currentAesIv));
-            }
-
-            err = (SOCK_RET)sendInputPacketOnControlStream((unsigned char*) encryptedBuffer,
-                                                            (int)(encryptedSize + sizeof(encryptedLengthPrefix)),
-                                                            holder->channelId,
-                                                            holder->enetPacketFlags,
-                                                            moreData);
-            if (err < 0) {
-                Limelog("Input: sendInputPacketOnControlStream() failed: %d\n", (int) err);
-                ListenerCallbacks.connectionTerminated(err);
-                return false;
-            }
-        }
+    // The entire control stream is encrypted, so we send the plaintext packet
+    // through and the control stream code will do the encryption.
+    err = sendInputPacketOnControlStream((unsigned char*)&holder->packet,
+                                         PACKET_SIZE(holder),
+                                         holder->channelId,
+                                         holder->enetPacketFlags,
+                                         moreData || LbqGetItemCount(&packetQueue) > 0);
+    if (err < 0) {
+        Limelog("Input: sendInputPacketOnControlStream() failed: %d\n", err);
+        ListenerCallbacks.connectionTerminated(err);
+        return false;
     }
 
     return true;
@@ -319,22 +216,40 @@ static void floatToNetfloat(float in, netfloat out) {
     }
 }
 
+// Returns the length in bytes of the UTF-8 code point at the given offset in the text,
+// or 0 if the byte at that offset does not start a valid UTF-8 code point.
+static uint32_t getUtf8CodePointLength(const char* utf8Text, uint32_t offset) {
+    uint8_t firstByte = (uint8_t)utf8Text[offset];
+    uint32_t codePointLength;
+
+    if ((firstByte & 0x80) == 0x00) {
+        // 1 byte code point
+        codePointLength = 1;
+    }
+    else if ((firstByte & 0xE0) == 0xC0) {
+        // 2 byte code point
+        codePointLength = 2;
+    }
+    else if ((firstByte & 0xF0) == 0xE0) {
+        // 3 byte code point
+        codePointLength = 3;
+    }
+    else if ((firstByte & 0xF8) == 0xF0) {
+        // 4 byte code point
+        codePointLength = 4;
+    }
+    else {
+        Limelog("Invalid unicode code point starting byte: %02x\n", firstByte);
+        return 0;
+    }
+
+    return codePointLength;
+}
+
 // Input thread proc
 static void inputSendThreadProc(void* context) {
     SOCK_RET err;
     PPACKET_HOLDER holder;
-    uint32_t multiControllerMagicLE;
-    uint32_t relMouseMagicLE;
-
-    if (AppVersionQuad[0] >= 5) {
-        multiControllerMagicLE = LE32(MULTI_CONTROLLER_MAGIC_GEN5);
-        relMouseMagicLE = LE32(MOUSE_MOVE_REL_MAGIC_GEN5);
-    }
-    else {
-        multiControllerMagicLE = LE32(MULTI_CONTROLLER_MAGIC);
-        relMouseMagicLE = LE32(MOUSE_MOVE_REL_MAGIC);
-    }
-
     uint64_t lastMousePacketTime = 0;
     uint64_t lastPenPacketTime = 0;
 
@@ -347,7 +262,7 @@ static void inputSendThreadProc(void* context) {
         // If it's a multi-controller packet, latch it by clearing currentQueuedControllerPacket.
         // This will prevent another thread from batching additional data into it while we're
         // trying to send it.
-        if (holder->packet.header.magic == multiControllerMagicLE) {
+        if (holder->packet.header.magic == LE32(MULTI_CONTROLLER_MAGIC)) {
             short controllerNumber = LE16(holder->packet.multiController.controllerNumber);
 
             PltLockMutex(&batchedInputMutex);
@@ -356,75 +271,76 @@ static void inputSendThreadProc(void* context) {
             // packet because something (like a button change) forced it to end the batch.
             // We only need to stop batching into the current packet we're sending here, so
             // it's fine if the input code continues to update a later packet concurrently.
-            if (holder == currentQueuedControllerPacket[controllerNumber]) {
+            LC_ASSERT(controllerNumber >= 0 && controllerNumber < MAX_GAMEPADS);
+            if (controllerNumber >= 0 && controllerNumber < MAX_GAMEPADS &&
+                holder == currentQueuedControllerPacket[controllerNumber]) {
                 currentQueuedControllerPacket[controllerNumber] = NULL;
             }
 
             PltUnlockMutex(&batchedInputMutex);
         }
         // If it's a relative mouse move packet, we can do batching
-        else if (holder->packet.header.magic == relMouseMagicLE) {
+        else if (holder->packet.header.magic == LE32(MOUSE_MOVE_REL_MAGIC)) {
             uint64_t now = PltGetMillis();
 
             // Delay for batching if required
             if (now < lastMousePacketTime + MOUSE_BATCHING_INTERVAL_MS) {
                 flushInputOnControlStream();
-                PltSleepMs((int)(lastMousePacketTime + MOUSE_BATCHING_INTERVAL_MS - now));
+                PltSleepMs((uint32_t)(lastMousePacketTime + MOUSE_BATCHING_INTERVAL_MS - now));
                 now = PltGetMillis();
             }
 
             PltLockMutex(&batchedInputMutex);
 
+            if (holder == currentQueuedRelativeMousePacket) {
+                currentQueuedRelativeMousePacket = NULL;
+            }
+
+            int deltaX = holder->relMouseDeltaX;
+            int deltaY = holder->relMouseDeltaY;
+
+            PltUnlockMutex(&batchedInputMutex);
+
             // Send as many packets as it takes to get the entire delta through
-            while (currentRelativeMouseState.deltaX != 0 || currentRelativeMouseState.deltaY != 0) {
+            while (deltaX != 0 || deltaY != 0) {
                 bool more = false;
 
-                if (currentRelativeMouseState.deltaX < INT16_MIN) {
+                if (deltaX < INT16_MIN) {
                     holder->packet.mouseMoveRel.deltaX = BE16(INT16_MIN);
-                    currentRelativeMouseState.deltaX -= INT16_MIN;
+                    deltaX -= INT16_MIN;
                     more = true;
                 }
-                else if (currentRelativeMouseState.deltaX > INT16_MAX) {
+                else if (deltaX > INT16_MAX) {
                     holder->packet.mouseMoveRel.deltaX = BE16(INT16_MAX);
-                    currentRelativeMouseState.deltaX -= INT16_MAX;
+                    deltaX -= INT16_MAX;
                     more = true;
                 }
                 else {
-                    holder->packet.mouseMoveRel.deltaX = BE16(currentRelativeMouseState.deltaX);
-                    currentRelativeMouseState.deltaX = 0;
+                    holder->packet.mouseMoveRel.deltaX = BE16(deltaX);
+                    deltaX = 0;
                 }
 
-                if (currentRelativeMouseState.deltaY < INT16_MIN) {
+                if (deltaY < INT16_MIN) {
                     holder->packet.mouseMoveRel.deltaY = BE16(INT16_MIN);
-                    currentRelativeMouseState.deltaY -= INT16_MIN;
+                    deltaY -= INT16_MIN;
                     more = true;
                 }
-                else if (currentRelativeMouseState.deltaY > INT16_MAX) {
+                else if (deltaY > INT16_MAX) {
                     holder->packet.mouseMoveRel.deltaY = BE16(INT16_MAX);
-                    currentRelativeMouseState.deltaY -= INT16_MAX;
+                    deltaY -= INT16_MAX;
                     more = true;
                 }
                 else {
-                    holder->packet.mouseMoveRel.deltaY = BE16(currentRelativeMouseState.deltaY);
-                    currentRelativeMouseState.deltaY = 0;
+                    holder->packet.mouseMoveRel.deltaY = BE16(deltaY);
+                    deltaY = 0;
                 }
-
-                // Don't hold the batching lock while we're doing network I/O
-                PltUnlockMutex(&batchedInputMutex);
 
                 // Encrypt and send the split packet
                 if (!sendInputPacket(holder, more)) {
                     freePacketHolder(holder);
                     return;
                 }
-
-                PltLockMutex(&batchedInputMutex);
             }
-
-            // The state change is no longer pending
-            currentRelativeMouseState.dirty = false;
-
-            PltUnlockMutex(&batchedInputMutex);
 
             lastMousePacketTime = now;
 
@@ -440,26 +356,15 @@ static void inputSendThreadProc(void* context) {
             // Delay for batching if required
             if (now < lastMousePacketTime + MOUSE_BATCHING_INTERVAL_MS) {
                 flushInputOnControlStream();
-                PltSleepMs((int)(lastMousePacketTime + MOUSE_BATCHING_INTERVAL_MS - now));
+                PltSleepMs((uint32_t)(lastMousePacketTime + MOUSE_BATCHING_INTERVAL_MS - now));
                 now = PltGetMillis();
             }
 
             PltLockMutex(&batchedInputMutex);
 
-            // Populate the packet with the latest state
-            holder->packet.mouseMoveAbs.x = BE16(currentAbsoluteMouseState.x);
-            holder->packet.mouseMoveAbs.y = BE16(currentAbsoluteMouseState.y);
-
-            // There appears to be a rounding error in GFE's scaling calculation which prevents
-            // the cursor from reaching the far edge of the screen when streaming at smaller
-            // resolutions with a higher desktop resolution (like streaming 720p with a desktop
-            // resolution of 1080p, or streaming 720p/1080p with a desktop resolution of 4K).
-            // Subtracting one from the reference dimensions seems to work around this issue.
-            holder->packet.mouseMoveAbs.width = BE16(currentAbsoluteMouseState.width - 1);
-            holder->packet.mouseMoveAbs.height = BE16(currentAbsoluteMouseState.height - 1);
-
-            // The state change is no longer pending
-            currentAbsoluteMouseState.dirty = false;
+            if (holder == currentQueuedAbsoluteMousePacket) {
+                currentQueuedAbsoluteMousePacket = NULL;
+            }
 
             PltUnlockMutex(&batchedInputMutex);
 
@@ -472,7 +377,7 @@ static void inputSendThreadProc(void* context) {
             // Delay for batching if required
             if (now < lastPenPacketTime + PEN_BATCHING_INTERVAL_MS) {
                 flushInputOnControlStream();
-                PltSleepMs((int)(lastPenPacketTime + PEN_BATCHING_INTERVAL_MS - now));
+                PltSleepMs((uint32_t)(lastPenPacketTime + PEN_BATCHING_INTERVAL_MS - now));
                 now = PltGetMillis();
             }
 
@@ -489,8 +394,9 @@ static void inputSendThreadProc(void* context) {
                     break;
                 }
 
-                // If the buttons or event type is different, we cannot batch
+                // If the buttons, tool type, or event type is different, we cannot batch
                 if (holder->packet.pen.penButtons != penBatchHolder->packet.pen.penButtons ||
+                    holder->packet.pen.toolType != penBatchHolder->packet.pen.toolType ||
                     holder->packet.pen.eventType != penBatchHolder->packet.pen.eventType) {
                     break;
                 }
@@ -499,6 +405,9 @@ static void inputSendThreadProc(void* context) {
                 if (LbqPollQueueElement(&packetQueue, (void**)&penBatchHolder) != LBQ_SUCCESS) {
                     break;
                 }
+
+                // Propagate the reliable flag if any packet in this batch required reliability
+                penBatchHolder->enetPacketFlags |= holder->enetPacketFlags;
 
                 // Replace the current packet with the new one
                 freePacketHolder(holder);
@@ -549,64 +458,79 @@ static void inputSendThreadProc(void* context) {
             uint32_t totalLength = PAYLOAD_SIZE(holder) - sizeof(uint32_t);
             uint32_t i = 0;
 
-            // HACK: This is a workaround for the fact that GFE doesn't appear to synchronize keyboard
-            // and UTF-8 text events with each other. We need to make sure any previous keyboard events
-            // have been processed prior to sending these UTF-8 events to avoid interference between
-            // the two (especially with modifier keys).
-            flushInputOnControlStream();
-            while (!PltIsThreadInterrupted(&inputSendThread) && isControlDataInTransit()) {
-                PltSleepMs(10);
+            if (!IS_SUNSHINE()) {
+                // HACK: This is a workaround for the fact that GFE doesn't appear to synchronize keyboard
+                // and UTF-8 text events with each other. We need to make sure any previous keyboard events
+                // have been processed prior to sending these UTF-8 events to avoid interference between
+                // the two (especially with modifier keys).
+                flushInputOnControlStream();
+                while (!PltIsThreadInterrupted(&inputSendThread) && isControlDataInTransit()) {
+                    PltSleepMs(10);
+                }
+
+                // Finally, sleep an additional 50 ms to allow the events to be processed by Windows
+                PltSleepMs(50);
             }
 
-            // Finally, sleep an additional 50 ms to allow the events to be processed by Windows
-            PltSleepMs(50);
-
-            // We send each Unicode code point individually. This way we can always ensure they will
-            // never straddle a packet boundary (which will cause a parsing error on the host).
             while (i < totalLength && !PltIsThreadInterrupted(&inputSendThread)) {
-                uint32_t codePointLength;
-                uint8_t firstByte = (uint8_t)holder->packet.unicode.text[i];
-                if ((firstByte & 0x80) == 0x00) {
-                    // 1 byte code point
-                    codePointLength = 1;
-                }
-                else if ((firstByte & 0xE0) == 0xC0) {
-                    // 2 byte code point
-                    codePointLength = 2;
-                }
-                else if ((firstByte & 0xF0) == 0xE0) {
-                    // 3 byte code point
-                    codePointLength = 3;
-                }
-                else if ((firstByte & 0xF8) == 0xF0) {
-                    // 4 byte code point
-                    codePointLength = 4;
+                uint32_t chunkLength = 0;
+                uint32_t remaining = totalLength - i;
+
+                if (IS_SUNSHINE()) {
+                    // Sunshine accepts multiple code points per packet, so we pack as many as
+                    // fit within the NV_UNICODE_PACKET to send fewer packets overall. Code points
+                    // are never split across packet boundaries.
+                    while (chunkLength < remaining) {
+                        uint32_t codePointLength = getUtf8CodePointLength(holder->packet.unicode.text, i + chunkLength);
+                        if (codePointLength == 0) {
+                            break;
+                        }
+                        if (chunkLength + codePointLength > UTF8_TEXT_EVENT_MAX_COUNT) {
+                            break;
+                        }
+                        chunkLength += codePointLength;
+                    }
+
+                    // No code point fit, so stop sending
+                    if (chunkLength == 0) {
+                        break;
+                    }
                 }
                 else {
-                    Limelog("Invalid unicode code point starting byte: %02x\n", firstByte);
-                    break;
+                    // We send each Unicode code point individually. This way we can always ensure they will
+                    // never straddle a packet boundary (which will cause a parsing error on the host).
+                    uint32_t codePointLength = getUtf8CodePointLength(holder->packet.unicode.text, i);
+                    if (codePointLength == 0) {
+                        break;
+                    }
+                    chunkLength = codePointLength;
                 }
 
-                // Use the original packet as a template and fixup to send one code point at a time
-                splitPacket = *holder;
-                splitPacket.packet.unicode.header.size = BE32(sizeof(uint32_t) + codePointLength);
-                memcpy(splitPacket.packet.unicode.text, &holder->packet.unicode.text[i], codePointLength);
+                // Clamp the chunk if the final code point is truncated
+                if (chunkLength > remaining) {
+                    chunkLength = remaining;
+                }
 
-                // Encrypt and send the split packet
-                if (!sendInputPacket(&splitPacket, i + 1 < totalLength)) {
+                // Use the original packet as a template and fixup to send the chunk
+                splitPacket = *holder;
+                splitPacket.packet.unicode.header.size = BE32(sizeof(uint32_t) + chunkLength);
+                memcpy(splitPacket.packet.unicode.text, &holder->packet.unicode.text[i], chunkLength);
+
+                // Encrypt and send the chunk
+                if (!sendInputPacket(&splitPacket, i + chunkLength < totalLength)) {
                     freePacketHolder(holder);
                     return;
                 }
 
-                i += codePointLength;
+                i += chunkLength;
             }
 
             freePacketHolder(holder);
             continue;
         }
 
-        // Encrypt and send the input packet
-        if (!sendInputPacket(holder, LbqGetItemCount(&packetQueue) > 0)) {
+        // Encrypt and send the input packet (sendInputPacket checks packetQueue for batching)
+        if (!sendInputPacket(holder, false)) {
             freePacketHolder(holder);
             return;
         }
@@ -619,12 +543,6 @@ static void inputSendThreadProc(void* context) {
 static int sendEnableHaptics(void) {
     PPACKET_HOLDER holder;
     int err;
-
-    // Avoid sending this on earlier server versions, since they may terminate
-    // the connection upon receiving an unexpected packet.
-    if (!APP_VERSION_AT_LEAST(7, 1, 0)) {
-        return 0;
-    }
 
     holder = allocatePacketHolder(0);
     if (holder == NULL) {
@@ -651,28 +569,13 @@ static int sendEnableHaptics(void) {
 int startInputStream(void) {
     int err;
 
-    // After Gen 5, we send input on the control stream
-    if (AppVersionQuad[0] < 5) {
-        inputSock = connectTcpSocket(&RemoteAddr, AddrLen,
-            35043, INPUT_STREAM_TIMEOUT_SEC);
-        if (inputSock == INVALID_SOCKET) {
-            return LastSocketFail();
-        }
-
-        enableNoDelay(inputSock);
-    }
-
     err = PltCreateThread("InputSend", inputSendThreadProc, NULL, &inputSendThread);
     if (err != 0) {
-        if (inputSock != INVALID_SOCKET) {
-            closeSocket(inputSock);
-            inputSock = INVALID_SOCKET;
-        }
         return err;
     }
 
     // Allow input packets to be queued now
-    initialized = true;
+    atomic_store_explicit(&initialized, true, memory_order_release);
 
     // GFE will not send haptics events without this magic packet first
     sendEnableHaptics();
@@ -683,22 +586,13 @@ int startInputStream(void) {
 // Stops the input stream
 int stopInputStream(void) {
     // No more packets should be queued now
-    initialized = false;
+    atomic_store_explicit(&initialized, false, memory_order_release);
     LbqSignalQueueShutdown(&packetHolderFreeList);
 
     // Signal the input send thread to drain all pending
     // input packets before shutting down.
     LbqSignalQueueDrain(&packetQueue);
     PltJoinThread(&inputSendThread);
-
-    if (inputSock != INVALID_SOCKET) {
-        shutdownTcpSocket(inputSock);
-    }
-
-    if (inputSock != INVALID_SOCKET) {
-        closeSocket(inputSock);
-        inputSock = INVALID_SOCKET;
-    }
 
     return 0;
 }
@@ -707,8 +601,9 @@ int stopInputStream(void) {
 int LiSendMouseMoveEvent(short deltaX, short deltaY) {
     PPACKET_HOLDER holder;
     int err;
+    bool enqueueHolder = false;
 
-    if (!initialized) {
+    if (!atomic_load_explicit(&initialized, memory_order_acquire)) {
         return -2;
     }
 
@@ -718,20 +613,15 @@ int LiSendMouseMoveEvent(short deltaX, short deltaY) {
 
     PltLockMutex(&batchedInputMutex);
 
-    // Combine the previous deltas with the new one
-    currentRelativeMouseState.deltaX += deltaX;
-    currentRelativeMouseState.deltaY += deltaY;
+    // Switching to relative motion ends any pending absolute mouse batch
+    currentQueuedAbsoluteMousePacket = NULL;
 
-    // Queue a packet holder if this is the only pending relative mouse event
-    if (!currentRelativeMouseState.dirty) {
-        // Set the dirty flag to claim ownership of inserting the packet holder
-        // and unlock to allow other threads to enqueue or process input.
-        currentRelativeMouseState.dirty = true;
+    holder = currentQueuedRelativeMousePacket;
+    if (!holder) {
         PltUnlockMutex(&batchedInputMutex);
 
         holder = allocatePacketHolder(0);
         if (holder == NULL) {
-            currentRelativeMouseState.dirty = false;
             return -1;
         }
 
@@ -742,28 +632,39 @@ int LiSendMouseMoveEvent(short deltaX, short deltaY) {
         holder->enetPacketFlags = ENET_PACKET_FLAG_RELIABLE;
 
         holder->packet.mouseMoveRel.header.size = BE32(sizeof(NV_REL_MOUSE_MOVE_PACKET) - sizeof(uint32_t));
-        if (AppVersionQuad[0] >= 5) {
-            holder->packet.mouseMoveRel.header.magic = LE32(MOUSE_MOVE_REL_MAGIC_GEN5);
-        }
-        else {
-            holder->packet.mouseMoveRel.header.magic = LE32(MOUSE_MOVE_REL_MAGIC);
-        }
+        holder->packet.mouseMoveRel.header.magic = LE32(MOUSE_MOVE_REL_MAGIC);
 
-        // Remaining fields are set in the input thread based on the latest currentRelativeMouseState values
+        holder->relMouseDeltaX = 0;
+        holder->relMouseDeltaY = 0;
 
+        enqueueHolder = true;
+
+        PltLockMutex(&batchedInputMutex);
+        currentQueuedRelativeMousePacket = holder;
+    }
+
+    // Combine previous deltas with the new one
+    holder->relMouseDeltaX += deltaX;
+    holder->relMouseDeltaY += deltaY;
+
+    PltUnlockMutex(&batchedInputMutex);
+
+    if (enqueueHolder) {
         err = LbqOfferQueueItem(&packetQueue, holder, &holder->entry);
         if (err != LBQ_SUCCESS) {
             LC_ASSERT(err == LBQ_BOUND_EXCEEDED);
             Limelog("Input queue reached maximum size limit\n");
-            freePacketHolder(holder);
 
-            // We weren't able to insert the entry, so let the next call try again
-            currentRelativeMouseState.dirty = false;
+            PltLockMutex(&batchedInputMutex);
+            if (currentQueuedRelativeMousePacket == holder) {
+                currentQueuedRelativeMousePacket = NULL;
+            }
+            PltUnlockMutex(&batchedInputMutex);
+
+            freePacketHolder(holder);
         }
     }
     else {
-        // There's already a packet holder queued to send this event
-        PltUnlockMutex(&batchedInputMutex);
         err = 0;
     }
 
@@ -774,29 +675,23 @@ int LiSendMouseMoveEvent(short deltaX, short deltaY) {
 int LiSendMousePositionEvent(short x, short y, short referenceWidth, short referenceHeight) {
     PPACKET_HOLDER holder;
     int err;
+    bool enqueueHolder = false;
 
-    if (!initialized) {
+    if (!atomic_load_explicit(&initialized, memory_order_acquire)) {
         return -2;
     }
 
     PltLockMutex(&batchedInputMutex);
 
-    // Overwrite the previous mouse location with the new one
-    currentAbsoluteMouseState.x = x;
-    currentAbsoluteMouseState.y = y;
-    currentAbsoluteMouseState.width = referenceWidth;
-    currentAbsoluteMouseState.height = referenceHeight;
+    // Switching to absolute position ends any pending relative mouse batch
+    currentQueuedRelativeMousePacket = NULL;
 
-    // Queue a packet holder if this is the only pending absolute mouse event
-    if (!currentAbsoluteMouseState.dirty) {
-        // Set the dirty flag to claim ownership of inserting the packet holder
-        // and unlock to allow other threads to enqueue or process input.
-        currentAbsoluteMouseState.dirty = true;
+    holder = currentQueuedAbsoluteMousePacket;
+    if (!holder) {
         PltUnlockMutex(&batchedInputMutex);
 
         holder = allocatePacketHolder(0);
         if (holder == NULL) {
-            currentAbsoluteMouseState.dirty = false;
             return -1;
         }
 
@@ -809,21 +704,42 @@ int LiSendMousePositionEvent(short x, short y, short referenceWidth, short refer
         holder->packet.mouseMoveAbs.header.magic = LE32(MOUSE_MOVE_ABS_MAGIC);
         holder->packet.mouseMoveAbs.unused = 0;
 
-        // Remaining fields are set in the input thread based on the latest currentAbsoluteMouseState values
+        enqueueHolder = true;
 
+        PltLockMutex(&batchedInputMutex);
+        currentQueuedAbsoluteMousePacket = holder;
+    }
+
+    // Overwrite the previous mouse location with the new one
+    holder->packet.mouseMoveAbs.x = BE16(x);
+    holder->packet.mouseMoveAbs.y = BE16(y);
+
+    // There appears to be a rounding error in GFE's scaling calculation which prevents
+    // the cursor from reaching the far edge of the screen when streaming at smaller
+    // resolutions with a higher desktop resolution (like streaming 720p with a desktop
+    // resolution of 1080p, or streaming 720p/1080p with a desktop resolution of 4K).
+    // Subtracting one from the reference dimensions seems to work around this issue.
+    holder->packet.mouseMoveAbs.width = BE16(referenceWidth - 1);
+    holder->packet.mouseMoveAbs.height = BE16(referenceHeight - 1);
+
+    PltUnlockMutex(&batchedInputMutex);
+
+    if (enqueueHolder) {
         err = LbqOfferQueueItem(&packetQueue, holder, &holder->entry);
         if (err != LBQ_SUCCESS) {
             LC_ASSERT(err == LBQ_BOUND_EXCEEDED);
             Limelog("Input queue reached maximum size limit\n");
-            freePacketHolder(holder);
 
-            // We weren't able to insert the entry, so let the next call try again
-            currentAbsoluteMouseState.dirty = false;
+            PltLockMutex(&batchedInputMutex);
+            if (currentQueuedAbsoluteMousePacket == holder) {
+                currentQueuedAbsoluteMousePacket = NULL;
+            }
+            PltUnlockMutex(&batchedInputMutex);
+
+            freePacketHolder(holder);
         }
     }
     else {
-        // There's already a packet holder queued to send this event
-        PltUnlockMutex(&batchedInputMutex);
         err = 0;
     }
 
@@ -851,10 +767,22 @@ int LiSendMouseMoveAsMousePositionEvent(short deltaX, short deltaY, short refere
 // Send a mouse button event to the streaming machine
 int LiSendMouseButtonEvent(char action, int button) {
     PPACKET_HOLDER holder;
+    uint32_t magic;
     int err;
 
-    if (!initialized) {
+    if (!atomic_load_explicit(&initialized, memory_order_acquire)) {
         return -2;
+    }
+
+    if (action == BUTTON_ACTION_PRESS) {
+        magic = MOUSE_BUTTON_DOWN_EVENT_MAGIC;
+    }
+    else if (action == BUTTON_ACTION_RELEASE) {
+        magic = MOUSE_BUTTON_UP_EVENT_MAGIC;
+    }
+    else {
+        LC_ASSERT(false);
+        return -3;
     }
 
     holder = allocatePacketHolder(0);
@@ -865,12 +793,16 @@ int LiSendMouseButtonEvent(char action, int button) {
     holder->channelId = CTRL_CHANNEL_MOUSE;
     holder->enetPacketFlags = ENET_PACKET_FLAG_RELIABLE;
     holder->packet.mouseButton.header.size = BE32(sizeof(NV_MOUSE_BUTTON_PACKET) - sizeof(uint32_t));
-    holder->packet.mouseButton.header.magic = (uint8_t)action;
-    if (AppVersionQuad[0] >= 5) {
-        holder->packet.mouseButton.header.magic++;
-    }
-    holder->packet.mouseButton.header.magic = LE32(holder->packet.mouseButton.header.magic);
+    holder->packet.mouseButton.header.magic = LE32(magic);
     holder->packet.mouseButton.button = (uint8_t)button;
+
+    // End any current mouse motion batches so that mouse movements that occurred
+    // before this button event are sent before it, and mouse movements that occur
+    // after this button event are sent after it.
+    PltLockMutex(&batchedInputMutex);
+    currentQueuedRelativeMousePacket = NULL;
+    currentQueuedAbsoluteMousePacket = NULL;
+    PltUnlockMutex(&batchedInputMutex);
 
     err = LbqOfferQueueItem(&packetQueue, holder, &holder->entry);
     if (err != LBQ_SUCCESS) {
@@ -885,10 +817,22 @@ int LiSendMouseButtonEvent(char action, int button) {
 // Send a key press event to the streaming machine
 int LiSendKeyboardEvent2(short keyCode, char keyAction, char modifiers, char flags) {
     PPACKET_HOLDER holder;
+    uint32_t magic;
     int err;
 
-    if (!initialized) {
+    if (!atomic_load_explicit(&initialized, memory_order_acquire)) {
         return -2;
+    }
+
+    if (keyAction == KEY_ACTION_DOWN) {
+        magic = KEY_DOWN_EVENT_MAGIC;
+    }
+    else if (keyAction == KEY_ACTION_UP) {
+        magic = KEY_UP_EVENT_MAGIC;
+    }
+    else {
+        LC_ASSERT(false);
+        return -3;
     }
 
     holder = allocatePacketHolder(0);
@@ -941,10 +885,13 @@ int LiSendKeyboardEvent2(short keyCode, char keyAction, char modifiers, char fla
                 // No fixups
                 break;
         }
+
+        // MODIFIER_EXTENDED is a Sunshine extension
+        modifiers &= ~MODIFIER_EXTENDED;
     }
 
     holder->packet.keyboard.header.size = BE32(sizeof(NV_KEYBOARD_PACKET) - sizeof(uint32_t));
-    holder->packet.keyboard.header.magic = LE32((uint32_t)keyAction);
+    holder->packet.keyboard.header.magic = LE32(magic);
     holder->packet.keyboard.flags = IS_SUNSHINE() ? flags : 0;
     holder->packet.keyboard.keyCode = LE16(keyCode);
     holder->packet.keyboard.modifiers = modifiers;
@@ -968,8 +915,21 @@ int LiSendUtf8TextEvent(const char *text, unsigned int length) {
     PPACKET_HOLDER holder;
     int err;
 
-    if (!initialized) {
+    if (!atomic_load_explicit(&initialized, memory_order_acquire)) {
         return -2;
+    }
+
+    if (length == 0) {
+        return 0;
+    }
+
+    if (text == NULL) {
+        LC_ASSERT(text != NULL);
+        return -3;
+    }
+
+    if (length > UINT32_MAX - sizeof(NV_INPUT_HEADER)) {
+        return -3;
     }
 
     holder = allocatePacketHolder(length);
@@ -977,11 +937,11 @@ int LiSendUtf8TextEvent(const char *text, unsigned int length) {
         return -1;
     }
 
-    holder->channelId = CTRL_CHANNEL_UTF8;
+    holder->channelId = CTRL_CHANNEL_KEYBOARD;
     holder->enetPacketFlags = ENET_PACKET_FLAG_RELIABLE;
 
     // Magic + string length
-    holder->packet.unicode.header.size = BE32(sizeof(uint32_t) + length);
+    holder->packet.unicode.header.size = BE32((uint32_t)(sizeof(uint32_t) + length));
     holder->packet.unicode.header.magic = LE32(UTF8_TEXT_EVENT_MAGIC);
     memcpy(holder->packet.unicode.text, text, length);
 
@@ -995,7 +955,7 @@ int LiSendUtf8TextEvent(const char *text, unsigned int length) {
     return err;
 }
 
-static int sendControllerEventInternal(short controllerNumber, short activeGamepadMask,
+static int sendControllerEventInternal(uint8_t controllerNumber, uint16_t activeGamepadMask,
     int buttonFlags, unsigned char leftTrigger, unsigned char rightTrigger,
     short leftStickX, short leftStickY, short rightStickX, short rightStickY)
 {
@@ -1003,7 +963,7 @@ static int sendControllerEventInternal(short controllerNumber, short activeGamep
     int err;
     bool enqueueHolder = false;
 
-    if (!initialized) {
+    if (!atomic_load_explicit(&initialized, memory_order_acquire)) {
         return -2;
     }
 
@@ -1046,9 +1006,6 @@ static int sendControllerEventInternal(short controllerNumber, short activeGamep
 
     // Check that this current input is compatible with the current batch
     if (holder) {
-        // We do not support batching with the legacy controller packet format
-        LC_ASSERT(AppVersionQuad[0] > 3);
-
         // If this new packet has different button flags, end the batch to ensure the
         // host receives the exact axis values present at the time of the button press.
         if (holder->packet.multiController.buttonFlags != LE16((short)buttonFlags) ||
@@ -1075,6 +1032,19 @@ static int sendControllerEventInternal(short controllerNumber, short activeGamep
         // TODO: Send this as unreliable sequenced when we have a delayed reliable retransmission thread
         holder->enetPacketFlags = ENET_PACKET_FLAG_RELIABLE;
 
+        // Populate the constant fields before enqueuing to avoid a data race with
+        // the input stream thread which reads the magic and controller number
+        // values prior to acquiring the batchedInputMutex.
+        holder->packet.multiController.header.size = BE32(sizeof(NV_MULTI_CONTROLLER_PACKET) - sizeof(uint32_t));
+        holder->packet.multiController.header.magic = LE32(MULTI_CONTROLLER_MAGIC);
+        holder->packet.multiController.headerB = LE16(MC_HEADER_B);
+        holder->packet.multiController.controllerNumber = LE16(controllerNumber);
+        holder->packet.multiController.midB = LE16(MC_MID_B);
+        holder->packet.multiController.buttonFlags = LE16((short)buttonFlags);
+        holder->packet.multiController.tailA = LE16(MC_TAIL_A);
+        holder->packet.multiController.buttonFlags2 = IS_SUNSHINE() ? LE16((short)(buttonFlags >> 16)) : 0;
+        holder->packet.multiController.tailB = LE16(MC_TAIL_B);
+
         // Remember that we need to enqueue this holder since it's new
         enqueueHolder = true;
 
@@ -1084,53 +1054,17 @@ static int sendControllerEventInternal(short controllerNumber, short activeGamep
         PltLockMutex(&batchedInputMutex);
     }
 
-    if (AppVersionQuad[0] == 3) {
-        // Generation 3 servers don't support multiple controllers so we send
-        // the legacy packet
-        holder->packet.controller.header.size = BE32(sizeof(NV_CONTROLLER_PACKET) - sizeof(uint32_t));
-        holder->packet.controller.header.magic = LE32(CONTROLLER_MAGIC);
-        holder->packet.controller.headerB = LE16(C_HEADER_B);
-        holder->packet.controller.buttonFlags = LE16(buttonFlags);
-        holder->packet.controller.leftTrigger = leftTrigger;
-        holder->packet.controller.rightTrigger = rightTrigger;
-        holder->packet.controller.leftStickX = LE16(leftStickX);
-        holder->packet.controller.leftStickY = LE16(leftStickY);
-        holder->packet.controller.rightStickX = LE16(rightStickX);
-        holder->packet.controller.rightStickY = LE16(rightStickY);
-        holder->packet.controller.tailA = LE32(C_TAIL_A);
-        holder->packet.controller.tailB = LE16(C_TAIL_B);
-    }
-    else {
-        // Generation 4+ servers support passing the controller number
-        holder->packet.multiController.header.size = BE32(sizeof(NV_MULTI_CONTROLLER_PACKET) - sizeof(uint32_t));
+    holder->packet.multiController.activeGamepadMask = LE16(activeGamepadMask);
+    holder->packet.multiController.leftTrigger = leftTrigger;
+    holder->packet.multiController.rightTrigger = rightTrigger;
+    holder->packet.multiController.leftStickX = LE16(leftStickX);
+    holder->packet.multiController.leftStickY = LE16(leftStickY);
+    holder->packet.multiController.rightStickX = LE16(rightStickX);
+    holder->packet.multiController.rightStickY = LE16(rightStickY);
 
-        // On Gen 5 servers, the header code is decremented by one
-        if (AppVersionQuad[0] >= 5) {
-            holder->packet.multiController.header.magic = LE32(MULTI_CONTROLLER_MAGIC_GEN5);
-        }
-        else {
-            holder->packet.multiController.header.magic = LE32(MULTI_CONTROLLER_MAGIC);
-        }
-
-        holder->packet.multiController.headerB = LE16(MC_HEADER_B);
-        holder->packet.multiController.controllerNumber = LE16(controllerNumber);
-        holder->packet.multiController.activeGamepadMask = LE16(activeGamepadMask);
-        holder->packet.multiController.midB = LE16(MC_MID_B);
-        holder->packet.multiController.buttonFlags = LE16((short)buttonFlags);
-        holder->packet.multiController.leftTrigger = leftTrigger;
-        holder->packet.multiController.rightTrigger = rightTrigger;
-        holder->packet.multiController.leftStickX = LE16(leftStickX);
-        holder->packet.multiController.leftStickY = LE16(leftStickY);
-        holder->packet.multiController.rightStickX = LE16(rightStickX);
-        holder->packet.multiController.rightStickY = LE16(rightStickY);
-        holder->packet.multiController.tailA = LE16(MC_TAIL_A);
-        holder->packet.multiController.buttonFlags2 = IS_SUNSHINE() ? LE16((short)(buttonFlags >> 16)) : 0;
-        holder->packet.multiController.tailB = LE16(MC_TAIL_B);
-
-        if (enqueueHolder) {
-            // Make this new packet holder the current enqueued packet
-            currentQueuedControllerPacket[controllerNumber] = holder;
-        }
+    if (enqueueHolder) {
+        // Make this new packet holder the current enqueued packet
+        currentQueuedControllerPacket[controllerNumber] = holder;
     }
 
     // We can unlock the batched input mutex before enqueuing the new holder because
@@ -1150,6 +1084,13 @@ static int sendControllerEventInternal(short controllerNumber, short activeGamep
         if (err != LBQ_SUCCESS) {
             LC_ASSERT(err == LBQ_BOUND_EXCEEDED);
             Limelog("Input queue reached maximum size limit\n");
+
+            PltLockMutex(&batchedInputMutex);
+            if (currentQueuedControllerPacket[controllerNumber] == holder) {
+                currentQueuedControllerPacket[controllerNumber] = NULL;
+            }
+            PltUnlockMutex(&batchedInputMutex);
+
             freePacketHolder(holder);
         }
     }
@@ -1170,7 +1111,7 @@ int LiSendControllerEvent(int buttonFlags, unsigned char leftTrigger, unsigned c
 }
 
 // Send a controller event to the streaming machine
-int LiSendMultiControllerEvent(short controllerNumber, short activeGamepadMask,
+int LiSendMultiControllerEvent(uint8_t controllerNumber, uint16_t activeGamepadMask,
     int buttonFlags, unsigned char leftTrigger, unsigned char rightTrigger,
     short leftStickX, short leftStickY, short rightStickX, short rightStickY)
 {
@@ -1184,7 +1125,7 @@ int LiSendHighResScrollEvent(short scrollAmount) {
     PPACKET_HOLDER holder;
     int err;
 
-    if (!initialized) {
+    if (!atomic_load_explicit(&initialized, memory_order_acquire)) {
         return -2;
     }
 
@@ -1220,12 +1161,7 @@ int LiSendHighResScrollEvent(short scrollAmount) {
             holder->enetPacketFlags = ENET_PACKET_FLAG_RELIABLE;
 
             holder->packet.scroll.header.size = BE32(sizeof(NV_SCROLL_PACKET) - sizeof(uint32_t));
-            if (AppVersionQuad[0] >= 5) {
-                holder->packet.scroll.header.magic = LE32(SCROLL_MAGIC_GEN5);
-            }
-            else {
-                holder->packet.scroll.header.magic = LE32(SCROLL_MAGIC);
-            }
+            holder->packet.scroll.header.magic = LE32(SCROLL_MAGIC);
             holder->packet.scroll.scrollAmt1 = BE16(scrollAmount);
             holder->packet.scroll.scrollAmt2 = holder->packet.scroll.scrollAmt1;
             holder->packet.scroll.zero3 = 0;
@@ -1253,12 +1189,7 @@ int LiSendHighResScrollEvent(short scrollAmount) {
         holder->enetPacketFlags = ENET_PACKET_FLAG_RELIABLE;
 
         holder->packet.scroll.header.size = BE32(sizeof(NV_SCROLL_PACKET) - sizeof(uint32_t));
-        if (AppVersionQuad[0] >= 5) {
-            holder->packet.scroll.header.magic = LE32(SCROLL_MAGIC_GEN5);
-        }
-        else {
-            holder->packet.scroll.header.magic = LE32(SCROLL_MAGIC);
-        }
+        holder->packet.scroll.header.magic = LE32(SCROLL_MAGIC);
         holder->packet.scroll.scrollAmt1 = BE16(scrollAmount);
         holder->packet.scroll.scrollAmt2 = holder->packet.scroll.scrollAmt1;
         holder->packet.scroll.zero3 = 0;
@@ -1284,7 +1215,7 @@ int LiSendHighResHScrollEvent(short scrollAmount) {
     PPACKET_HOLDER holder;
     int err;
 
-    if (!initialized) {
+    if (!atomic_load_explicit(&initialized, memory_order_acquire)) {
         return -2;
     }
 
@@ -1328,7 +1259,7 @@ int LiSendTouchEvent(uint8_t eventType, uint32_t pointerId, float x, float y, fl
     PPACKET_HOLDER holder;
     int err;
 
-    if (!initialized) {
+    if (!atomic_load_explicit(&initialized, memory_order_acquire)) {
         return -2;
     }
 
@@ -1377,7 +1308,7 @@ int LiSendPenEvent(uint8_t eventType, uint8_t toolType, uint8_t penButtons,
     PPACKET_HOLDER holder;
     int err;
 
-    if (!initialized) {
+    if (!atomic_load_explicit(&initialized, memory_order_acquire)) {
         return -2;
     }
 
@@ -1393,10 +1324,13 @@ int LiSendPenEvent(uint8_t eventType, uint8_t toolType, uint8_t penButtons,
 
     holder->channelId = CTRL_CHANNEL_PEN;
 
-    // Allow move and hover events to be dropped if a newer one arrives (if no buttons changed),
+    // Allow move and hover events to be dropped if a newer one arrives (if no buttons or tool changed),
     // but don't allow state changing events like up/down/leave events to be dropped.
-    holder->enetPacketFlags = (TOUCH_EVENT_IS_BATCHABLE(eventType) && !(penButtons ^ currentPenButtonState)) ? 0 : ENET_PACKET_FLAG_RELIABLE;
+    holder->enetPacketFlags = (TOUCH_EVENT_IS_BATCHABLE(eventType) &&
+                               penButtons == currentPenButtonState &&
+                               toolType == currentPenToolType) ? 0 : ENET_PACKET_FLAG_RELIABLE;
     currentPenButtonState = penButtons;
+    currentPenToolType = toolType;
 
     holder->packet.pen.header.size = BE32(sizeof(SS_PEN_PACKET) - sizeof(uint32_t));
     holder->packet.pen.header.magic = LE32(SS_PEN_MAGIC);
@@ -1428,7 +1362,7 @@ int LiSendControllerArrivalEvent(uint8_t controllerNumber, uint16_t activeGamepa
     PPACKET_HOLDER holder;
     int err;
 
-    if (!initialized) {
+    if (!atomic_load_explicit(&initialized, memory_order_acquire)) {
         return -2;
     }
 
@@ -1475,7 +1409,7 @@ int LiSendControllerTouchEvent2(uint8_t controllerNumber, uint8_t eventType, uin
     PPACKET_HOLDER holder;
     int err;
 
-    if (!initialized) {
+    if (!atomic_load_explicit(&initialized, memory_order_acquire)) {
         return -2;
     }
 
@@ -1528,12 +1462,13 @@ int LiSendControllerMotionEvent(uint8_t controllerNumber, uint8_t motionType, fl
     PPACKET_HOLDER holder;
     int err;
 
-    if (!initialized) {
+    if (!atomic_load_explicit(&initialized, memory_order_acquire)) {
         return -2;
     }
 
     // Check for valid motion type values
-    if (motionType - 1 >= MAX_MOTION_EVENTS) {
+    if (motionType <= 0 || motionType - 1 >= MAX_MOTION_EVENTS) {
+        LC_ASSERT(motionType > 0);
         LC_ASSERT(motionType - 1 < MAX_MOTION_EVENTS);
         return -3;
     }
@@ -1561,7 +1496,9 @@ int LiSendControllerMotionEvent(uint8_t controllerNumber, uint8_t motionType, fl
 
         holder = allocatePacketHolder(0);
         if (holder == NULL) {
+            PltLockMutex(&batchedInputMutex);
             currentGamepadSensorState[controllerNumber][motionType - 1].dirty = false;
+            PltUnlockMutex(&batchedInputMutex);
             return -1;
         }
 
@@ -1583,7 +1520,9 @@ int LiSendControllerMotionEvent(uint8_t controllerNumber, uint8_t motionType, fl
             freePacketHolder(holder);
 
             // We weren't able to insert the entry, so let the next call try again
+            PltLockMutex(&batchedInputMutex);
             currentGamepadSensorState[controllerNumber][motionType - 1].dirty = false;
+            PltUnlockMutex(&batchedInputMutex);
         }
     }
     else {
@@ -1599,7 +1538,7 @@ int LiSendControllerBatteryEvent(uint8_t controllerNumber, uint8_t batteryState,
     PPACKET_HOLDER holder;
     int err;
 
-    if (!initialized) {
+    if (!atomic_load_explicit(&initialized, memory_order_acquire)) {
         return -2;
     }
 

@@ -1,5 +1,9 @@
 #include "Limelight-internal.h"
 #include "Rtsp.h"
+#include "VideoFormats.h"
+
+#include <errno.h>
+#include <limits.h>
 
 #define RTSP_CONNECT_TIMEOUT_SEC 10
 #define RTSP_RECEIVE_TIMEOUT_SEC 15
@@ -12,8 +16,6 @@ static char* sessionIdString;
 static bool hasSessionId;
 static int rtspClientVersion;
 static char urlAddr[URLSAFESTRING_LEN];
-static bool useEnet;
-static char* controlStreamId;
 static bool encryptedRtspEnabled;
 
 static PPLT_CRYPTO_CONTEXT encryptionCtx;
@@ -21,8 +23,8 @@ static PPLT_CRYPTO_CONTEXT decryptionCtx;
 static uint32_t encryptionSequenceNumber;
 
 static SOCKET sock = INVALID_SOCKET;
-static ENetHost* client;
-static ENetPeer* peer;
+
+#define CONTROL_STREAM_ID "streamid=control/13/0"
 
 #define CHAR_TO_INT(x) ((x) - '0')
 #define CHAR_IS_DIGIT(x) ((x) >= '0' && (x) <= '9')
@@ -82,7 +84,7 @@ static bool initializeRtspRequest(PRTSP_MESSAGE msg, char* command, char* target
     snprintf(clientVersionStr, sizeof(clientVersionStr), "%d", rtspClientVersion);
     if (!addOption(msg, "CSeq", sequenceNumberStr) ||
         !addOption(msg, "X-GS-ClientVersion", clientVersionStr) ||
-        (!useEnet && !addOption(msg, "Host", urlAddr))) {
+        !addOption(msg, "Host", urlAddr)) {
         freeMessage(msg);
         return false;
     }
@@ -211,7 +213,7 @@ static bool unsealRtspMessage(char* rawMessage, int rawMessageLen, PRTSP_MESSAGE
             return false;
         }
 
-        success = PltDecryptMessage(decryptionCtx, ALGORITHM_AES_GCM, 0,
+        success = PltDecryptMessage(decryptionCtx, ALGORITHM_AES_GCM, 0, 0, seq,
                                     (uint8_t*)StreamConfig.remoteInputAesKey, sizeof(StreamConfig.remoteInputAesKey),
                                     iv, sizeof(iv),
                                     encryptedMessage->tag, sizeof(encryptedMessage->tag),
@@ -229,7 +231,14 @@ static bool unsealRtspMessage(char* rawMessage, int rawMessageLen, PRTSP_MESSAGE
     }
 
     if (parseRtspMessage(response, decryptedMessage, decryptedMessageLen) == RTSP_ERROR_SUCCESS) {
-        success = true;
+        if (response->type == TYPE_RESPONSE) {
+            success = true;
+        }
+        else {
+            Limelog("Rejecting non-response RTSP message\n");
+            freeMessage(response);
+            success = false;
+        }
     }
     else {
         Limelog("Failed to parse RTSP response\n");
@@ -241,146 +250,6 @@ static bool unsealRtspMessage(char* rawMessage, int rawMessageLen, PRTSP_MESSAGE
     }
 
     return success;
-}
-
-// Send RTSP message and get response over ENet
-static bool transactRtspMessageEnet(PRTSP_MESSAGE request, PRTSP_MESSAGE response, bool expectingPayload, int* error) {
-    ENetEvent event;
-    char* serializedMessage;
-    int messageLen;
-    int offset;
-    ENetPacket* packet;
-    char* payload;
-    int payloadLength;
-    bool ret;
-    char* responseBuffer;
-
-    // RTSP encryption is not supported using ENet due to our special handling
-    // of the payload below. Modern versions of Sunshine use TCP for RTSP.
-    LC_ASSERT(!encryptedRtspEnabled);
-
-    *error = -1;
-    ret = false;
-    responseBuffer = NULL;
-
-    // We're going to handle the payload separately, so temporarily set the payload to NULL
-    payload = request->payload;
-    payloadLength = request->payloadLength;
-    request->payload = NULL;
-    request->payloadLength = 0;
-
-    // Serialize the RTSP message into a message buffer
-    serializedMessage = serializeRtspMessage(request, &messageLen);
-    if (serializedMessage == NULL) {
-        goto Exit;
-    }
-
-    // Create the reliable packet that describes our outgoing message
-    packet = enet_packet_create(serializedMessage, messageLen, ENET_PACKET_FLAG_RELIABLE);
-    if (packet == NULL) {
-        goto Exit;
-    }
-
-    // Send the message
-    if (enet_peer_send(peer, 0, packet) < 0) {
-        enet_packet_destroy(packet);
-        goto Exit;
-    }
-    enet_host_flush(client);
-
-    // If we have a payload to send, we'll need to send that separately
-    if (payload != NULL) {
-        packet = enet_packet_create(payload, payloadLength, ENET_PACKET_FLAG_RELIABLE);
-        if (packet == NULL) {
-            goto Exit;
-        }
-
-        // Send the payload
-        if (enet_peer_send(peer, 0, packet) < 0) {
-            enet_packet_destroy(packet);
-            goto Exit;
-        }
-
-        enet_host_flush(client);
-    }
-
-    // Wait for a reply
-    if (serviceEnetHost(client, &event, RTSP_RECEIVE_TIMEOUT_SEC * 1000) <= 0 ||
-        event.type != ENET_EVENT_TYPE_RECEIVE) {
-        Limelog("Failed to receive RTSP reply: %d\n", LastSocketFail());
-        goto Exit;
-    }
-
-    if (event.packet->dataLength > MAX_RTSP_RESPONSE_SIZE) {
-        Limelog("RTSP response exceeded maximum allowed size\n");
-        enet_packet_destroy(event.packet);
-        goto Exit;
-    }
-
-    responseBuffer = malloc(event.packet->dataLength);
-    if (responseBuffer == NULL) {
-        Limelog("Failed to allocate RTSP response buffer\n");
-        enet_packet_destroy(event.packet);
-        goto Exit;
-    }
-
-    // Copy the data out and destroy the packet
-    memcpy(responseBuffer, event.packet->data, event.packet->dataLength);
-    offset = (int) event.packet->dataLength;
-    enet_packet_destroy(event.packet);
-
-    // Wait for the payload if we're expecting some
-    if (expectingPayload) {
-        // The payload comes in a second packet
-        if (serviceEnetHost(client, &event, RTSP_RECEIVE_TIMEOUT_SEC * 1000) <= 0 ||
-            event.type != ENET_EVENT_TYPE_RECEIVE) {
-            Limelog("Failed to receive RTSP reply payload: %d\n", LastSocketFail());
-            goto Exit;
-        }
-
-        if ((size_t)offset + event.packet->dataLength > MAX_RTSP_RESPONSE_SIZE) {
-            Limelog("RTSP response exceeded maximum allowed size\n");
-            enet_packet_destroy(event.packet);
-            goto Exit;
-        }
-
-        responseBuffer = extendBuffer(responseBuffer, event.packet->dataLength + offset);
-        if (responseBuffer == NULL) {
-            Limelog("Failed to extend RTSP response buffer\n");
-            enet_packet_destroy(event.packet);
-            goto Exit;
-        }
-
-        // Copy the payload out to the end of the response buffer and destroy the packet
-        memcpy(&responseBuffer[offset], event.packet->data, event.packet->dataLength);
-        offset += (int) event.packet->dataLength;
-        enet_packet_destroy(event.packet);
-    }
-
-    if (parseRtspMessage(response, responseBuffer, offset) == RTSP_ERROR_SUCCESS) {
-        // Successfully parsed response
-        ret = true;
-    }
-    else {
-        Limelog("Failed to parse RTSP response\n");
-    }
-
-Exit:
-    // Swap back the payload pointer to avoid leaking memory later
-    request->payload = payload;
-    request->payloadLength = payloadLength;
-
-    // Free the serialized buffer
-    if (serializedMessage != NULL) {
-        free(serializedMessage);
-    }
-
-    // Free the response buffer
-    if (responseBuffer != NULL) {
-        free(responseBuffer);
-    }
-
-    return ret;
 }
 
 // Send RTSP message and get response over TCP
@@ -517,18 +386,13 @@ Exit:
     return ret;
 }
 
-static bool transactRtspMessage(PRTSP_MESSAGE request, PRTSP_MESSAGE response, bool expectingPayload, int* error) {
+static bool transactRtspMessage(PRTSP_MESSAGE request, PRTSP_MESSAGE response, int* error) {
     if (ConnectionInterrupted) {
         *error = -1;
         return false;
     }
 
-    if (useEnet) {
-        return transactRtspMessageEnet(request, response, expectingPayload, error);
-    }
-    else {
-        return transactRtspMessageTcp(request, response, error);
-    }
+    return transactRtspMessageTcp(request, response, error);
 }
 
 // Send RTSP OPTIONS request
@@ -540,7 +404,7 @@ static bool requestOptions(PRTSP_MESSAGE response, int* error) {
 
     ret = initializeRtspRequest(&request, "OPTIONS", rtspTargetUrl);
     if (ret) {
-        ret = transactRtspMessage(&request, response, false, error);
+        ret = transactRtspMessage(&request, response, error);
         freeMessage(&request);
     }
 
@@ -560,7 +424,7 @@ static bool requestDescribe(PRTSP_MESSAGE response, int* error) {
             "application/sdp") &&
             addOption(&request, "If-Modified-Since",
                 "Thu, 01 Jan 1970 00:00:00 GMT")) {
-            ret = transactRtspMessage(&request, response, true, error);
+            ret = transactRtspMessage(&request, response, error);
         }
         else {
             ret = false;
@@ -575,7 +439,6 @@ static bool requestDescribe(PRTSP_MESSAGE response, int* error) {
 static bool setupStream(PRTSP_MESSAGE response, char* target, int* error) {
     RTSP_MESSAGE request;
     bool ret;
-    char* transportValue;
 
     *error = -1;
 
@@ -588,20 +451,13 @@ static bool setupStream(PRTSP_MESSAGE response, char* target, int* error) {
             }
         }
 
-        if (AppVersionQuad[0] >= 6) {
-            // It looks like GFE doesn't care what we say our port is but
-            // we need to give it some port to successfully complete the
-            // handshake process.
-            transportValue = "unicast;X-GS-ClientPort=50000-50001";
-        }
-        else {
-            transportValue = " ";
-        }
-
-        if (addOption(&request, "Transport", transportValue) &&
+        // It looks like GFE doesn't care what we say our port is but
+        // we need to give it some port to successfully complete the
+        // handshake process.
+        if (addOption(&request, "Transport", "unicast;X-GS-ClientPort=50000-50001") &&
             addOption(&request, "If-Modified-Since",
                 "Thu, 01 Jan 1970 00:00:00 GMT")) {
-            ret = transactRtspMessage(&request, response, false, error);
+            ret = transactRtspMessage(&request, response, error);
         }
         else {
             ret = false;
@@ -622,9 +478,9 @@ static bool playStream(PRTSP_MESSAGE response, char* target, int* error) {
     *error = -1;
 
     ret = initializeRtspRequest(&request, "PLAY", target);
-    if (ret) {
+    if (ret != 0) {
         if (addOption(&request, "Session", sessionIdString)) {
-            ret = transactRtspMessage(&request, response, false, error);
+            ret = transactRtspMessage(&request, response, error);
         }
         else {
             ret = false;
@@ -644,8 +500,7 @@ static bool sendVideoAnnounce(PRTSP_MESSAGE response, int* error) {
 
     *error = -1;
 
-    ret = initializeRtspRequest(&request, "ANNOUNCE",
-                                APP_VERSION_AT_LEAST(7, 1, 431) ? controlStreamId : "streamid=video");
+    ret = initializeRtspRequest(&request, "ANNOUNCE", CONTROL_STREAM_ID);
     if (ret) {
         ret = false;
 
@@ -666,7 +521,7 @@ static bool sendVideoAnnounce(PRTSP_MESSAGE response, int* error) {
             goto FreeMessage;
         }
 
-        ret = transactRtspMessage(&request, response, false, error);
+        ret = transactRtspMessage(&request, response, error);
 
     FreeMessage:
         freeMessage(&request);
@@ -1014,39 +869,51 @@ static bool parseUrlAddrFromRtspUrlString(const char* rtspUrlString, char* desti
 // a=x-nv-bwe.bwuSafeZoneLowLimit:70\r\n
 bool parseSdpAttributeToUInt(const char* payload, const char* name, uint32_t* val) {
     // Find the entry for the specified attribute name
-    char* attribute = strstr(payload, name);
+    const char* attribute = strstr(payload, name);
     if (!attribute) {
         return false;
     }
 
     // Locate the start of the value
-    char* valst = strstr(attribute, ":");
+    const char* valst = strstr(attribute, ":");
     if (!valst) {
         return false;
     }
 
     // Read the integer up to the newline at the end of the SDP attribute
-    *val = strtoul(valst + 1, NULL, 0);
+    char* endPtr;
+    errno = 0;
+    unsigned long long parsedVal = strtoull(valst + 1, &endPtr, 0);
+    if (endPtr == valst + 1 || errno == ERANGE || parsedVal > UINT32_MAX) {
+        return false;
+    }
 
+    *val = (uint32_t)parsedVal;
     return true;
 }
 
 bool parseSdpAttributeToInt(const char* payload, const char* name, int* val) {
     // Find the entry for the specified attribute name
-    char* attribute = strstr(payload, name);
+    const char* attribute = strstr(payload, name);
     if (!attribute) {
         return false;
     }
 
     // Locate the start of the value
-    char* valst = strstr(attribute, ":");
+    const char* valst = strstr(attribute, ":");
     if (!valst) {
         return false;
     }
 
     // Read the integer up to the newline at the end of the SDP attribute
-    *val = strtol(valst + 1, NULL, 0);
+    char* endPtr;
+    errno = 0;
+    long long parsedVal = strtoll(valst + 1, &endPtr, 0);
+    if (endPtr == valst + 1 || errno == ERANGE || parsedVal < INT_MIN || parsedVal > INT_MAX) {
+        return false;
+    }
 
+    *val = (int)parsedVal;
     return true;
 }
 
@@ -1057,19 +924,14 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
     LC_ASSERT(RtspPortNumber != 0);
 
     // Initialize global state
-    useEnet = (AppVersionQuad[0] >= 5) && (AppVersionQuad[0] <= 7) && (AppVersionQuad[2] < 404);
-    if (ProxyTransportIsEnabled()) {
-        // ENet RTSP needs raw UDP; in app-proxy mode use TCP RTSP instead.
-        useEnet = false;
-    }
     currentSeqNumber = 1;
     hasSessionId = false;
-    controlStreamId = APP_VERSION_AT_LEAST(7, 1, 431) ? "streamid=control/13/0" : "streamid=control/1/0";
     AudioEncryptionEnabled = false;
     MicPortNumber = 0;
     encryptedRtspEnabled = serverInfo->rtspSessionUrl && strstr(serverInfo->rtspSessionUrl, "rtspenc://");
-    encryptionCtx = PltCreateCryptoContext();
-    decryptionCtx = PltCreateCryptoContext();
+    encryptionSequenceNumber = 0;
+    encryptionCtx = PltCreateCryptoContext(0);
+    decryptionCtx = PltCreateCryptoContext(1);
 
     // HACK: In order to get GFE to respect our request for a lower audio bitrate, we must
     // fake our target address so it doesn't match any of the PC's local interfaces. It seems
@@ -1094,70 +956,15 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
             // audio since it only does that for local streaming normally. We can avoid this limitation,
             // but only if the caller gave us the RTSP session URL that it received from the host during launch.
             addrToUrlSafeString(&RemoteAddr, urlAddr, sizeof(urlAddr));
-            snprintf(rtspTargetUrl, sizeof(rtspTargetUrl), "rtsp%s://%s:%u", useEnet ? "ru" : "", urlAddr, RtspPortNumber);
+            snprintf(rtspTargetUrl, sizeof(rtspTargetUrl), "rtsp://%s:%u", urlAddr, RtspPortNumber);
         }
     }
     else {
         PltSafeStrcpy(urlAddr, sizeof(urlAddr), "0.0.0.0");
-        snprintf(rtspTargetUrl, sizeof(rtspTargetUrl), "rtsp%s://%s:%u", useEnet ? "ru" : "", urlAddr, RtspPortNumber);
+        snprintf(rtspTargetUrl, sizeof(rtspTargetUrl), "rtsp://%s:%u", urlAddr, RtspPortNumber);
     }
 
-    switch (AppVersionQuad[0]) {
-        case 3:
-            rtspClientVersion = 10;
-            break;
-        case 4:
-            rtspClientVersion = 11;
-            break;
-        case 5:
-            rtspClientVersion = 12;
-            break;
-        case 6:
-            // Gen 6 has never been seen in the wild
-            rtspClientVersion = 13;
-            break;
-        case 7:
-        default:
-            rtspClientVersion = 14;
-            break;
-    }
-
-    // Setup ENet if required by this GFE version
-    if (useEnet) {
-        ENetAddress address;
-        ENetEvent event;
-
-        enet_address_set_address(&address, (struct sockaddr *)&RemoteAddr, AddrLen);
-        enet_address_set_port(&address, RtspPortNumber);
-
-        // Create a client that can use 1 outgoing connection and 1 channel
-        client = enet_host_create(RemoteAddr.ss_family, NULL, 1, 1, 0, 0);
-        if (client == NULL) {
-            return -1;
-        }
-
-        // Connect to the host
-        peer = enet_host_connect(client, &address, 1, 0);
-        if (peer == NULL) {
-            enet_host_destroy(client);
-            client = NULL;
-            return -1;
-        }
-
-        // Wait for the connect to complete
-        if (serviceEnetHost(client, &event, RTSP_CONNECT_TIMEOUT_SEC * 1000) <= 0 ||
-            event.type != ENET_EVENT_TYPE_CONNECT) {
-            Limelog("RTSP: Failed to connect to UDP port %u: error %d\n", RtspPortNumber, LastSocketFail());
-            enet_peer_reset(peer);
-            peer = NULL;
-            enet_host_destroy(client);
-            client = NULL;
-            return -1;
-        }
-
-        // Ensure the connect verify ACK is sent immediately
-        enet_host_flush(client);
-    }
+    rtspClientVersion = 14;
 
     {
         RTSP_MESSAGE response;
@@ -1205,52 +1012,18 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
             goto Exit;
         }
 
-        if ((StreamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_AV1) && strstr(response.payload, "AV1/90000")) {
-            if ((serverInfo->serverCodecModeSupport & SCM_AV1_HIGH10_444) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_AV1_HIGH10_444)) {
-                NegotiatedVideoFormat = VIDEO_FORMAT_AV1_HIGH10_444;
-            }
-            else if ((serverInfo->serverCodecModeSupport & SCM_AV1_MAIN10) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_AV1_MAIN10)) {
-                NegotiatedVideoFormat = VIDEO_FORMAT_AV1_MAIN10;
-            }
-            else if ((serverInfo->serverCodecModeSupport & SCM_AV1_HIGH8_444) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_AV1_HIGH8_444)) {
-                NegotiatedVideoFormat = VIDEO_FORMAT_AV1_HIGH8_444;
-            }
-            else {
-                NegotiatedVideoFormat = VIDEO_FORMAT_AV1_MAIN8;
-            }
+        NegotiatedVideoFormat = chooseVideoFormat(StreamConfig.supportedVideoFormats,
+                                                  serverInfo->serverCodecModeSupport, response.payload);
+        if (NegotiatedVideoFormat == 0) {
+            Limelog("No mutually supported video codec found in RTSP DESCRIBE response\n");
+            ret = -1;
+            freeMessage(&response);
+            goto Exit;
         }
-        else if ((StreamConfig.supportedVideoFormats & VIDEO_FORMAT_MASK_H265) && strstr(response.payload, "sprop-parameter-sets=AAAAAU")) {
-            // The RTSP DESCRIBE reply will contain a collection of SDP media attributes that
-            // describe the various supported video stream formats and include the SPS, PPS,
-            // and VPS (if applicable). We will use this information to determine whether the
-            // server can support HEVC. For some reason, they still set the MIME type of the HEVC
-            // format to H264, so we can't just look for the HEVC MIME type. What we'll do instead is
-            // look for the base 64 encoded VPS NALU prefix that is unique to the HEVC bitstream.
-            if ((serverInfo->serverCodecModeSupport & SCM_HEVC_REXT10_444) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_H265_REXT10_444)) {
-                NegotiatedVideoFormat = VIDEO_FORMAT_H265_REXT10_444;
-            }
-            else if ((serverInfo->serverCodecModeSupport & SCM_HEVC_MAIN10) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_H265_MAIN10)) {
-                NegotiatedVideoFormat = VIDEO_FORMAT_H265_MAIN10;
-            }
-            else if ((serverInfo->serverCodecModeSupport & SCM_HEVC_REXT8_444) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_H265_REXT8_444)) {
-                NegotiatedVideoFormat = VIDEO_FORMAT_H265_REXT8_444;
-            }
-            else {
-                NegotiatedVideoFormat = VIDEO_FORMAT_H265;
-            }
-        }
-        else {
-            if ((serverInfo->serverCodecModeSupport & SCM_H264_HIGH8_444) && (StreamConfig.supportedVideoFormats & VIDEO_FORMAT_H264_HIGH8_444)) {
-                NegotiatedVideoFormat = VIDEO_FORMAT_H264_HIGH8_444;
-            }
-            else {
-                NegotiatedVideoFormat = VIDEO_FORMAT_H264;
-            }
 
-            // Dimensions over 4096 are only supported with HEVC on NVENC
-            if (StreamConfig.width > 4096 || StreamConfig.height > 4096) {
-                Limelog("WARNING: Host PC doesn't support HEVC. Streaming at resolutions above 4K using H.264 will likely fail!\n");
-            }
+        if ((NegotiatedVideoFormat & VIDEO_FORMAT_MASK_H264) &&
+                (StreamConfig.width > 4096 || StreamConfig.height > 4096)) {
+            Limelog("WARNING: Streaming at resolutions above 4K using H.264 will likely fail!\n");
         }
 
         // Look for the SDP attribute that indicates we're dealing with a server that supports RFI
@@ -1294,117 +1067,127 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
         int error = -1;
         char* strtokCtx = NULL;
 
-            if (!setupStream(&response,
-                             AppVersionQuad[0] >= 5 ? "streamid=audio/0/0" : "streamid=audio",
-                             &error)) {
-                Limelog("RTSP SETUP streamid=audio request failed: %d\n", error);
-                ret = error;
-                goto Exit;
-            }
-
-            if (response.message.response.statusCode != 200) {
-                Limelog("RTSP SETUP streamid=audio request failed: %d\n",
-                    response.message.response.statusCode);
-                ret = response.message.response.statusCode;
-                freeMessage(&response);
-                goto Exit;
-            }
-
-            // Parse the audio port out of the RTSP SETUP response
-            LC_ASSERT(AudioPortNumber == 0);
-            if (!parseServerPortFromTransport(&response, &AudioPortNumber)) {
-                // Use the well known port if parsing fails
-                AudioPortNumber = 48000;
-
-                Limelog("Audio port: %u (RTSP parsing failed)\n", AudioPortNumber);
-            }
-            else {
-                Limelog("Audio port: %u\n", AudioPortNumber);
-            }
-
-            // Parse the Sunshine ping payload protocol extension if present
-            memset(&AudioPingPayload, 0, sizeof(AudioPingPayload));
-            pingPayload = getOptionContent(response.options, "X-SS-Ping-Payload");
-            if (pingPayload != NULL && strlen(pingPayload) == sizeof(AudioPingPayload.payload)) {
-                memcpy(AudioPingPayload.payload, pingPayload, sizeof(AudioPingPayload.payload));
-            }
-
-            // Let the audio stream know the port number is now finalized.
-            // NB: This is needed because audio stream init happens before RTSP,
-            // which is not the case for the video stream.
-            notifyAudioPortNegotiationComplete();
-
-            sessionId = getOptionContent(response.options, "Session");
-
-            if (sessionId == NULL) {
-                Limelog("RTSP SETUP streamid=audio is missing session attribute\n");
-                ret = -1;
-                freeMessage(&response);
-                goto Exit;
-            }
-
-            // Given there is a non-null session id, get the
-            // first token of the session until ";", which
-            // resolves any 454 session not found errors on
-            // standard RTSP server implementations.
-            // (i.e - sessionId = "DEADBEEFCAFE;timeout = 90")
-            sessionIdString = strdup(strtok_r(sessionId, ";", &strtokCtx));
-            if (sessionIdString == NULL) {
-                Limelog("Failed to duplicate session ID string\n");
-                ret = -1;
-                freeMessage(&response);
-                goto Exit;
-            }
-
-            hasSessionId = true;
-
-            freeMessage(&response);
+        if (!setupStream(&response,
+                         "streamid=audio/0/0",
+                         &error)) {
+            Limelog("RTSP SETUP streamid=audio request failed: %d\n", error);
+            ret = error;
+            goto Exit;
         }
 
-        {
-            RTSP_MESSAGE response;
-            int error = -1;
-            char* pingPayload;
-
-            if (!setupStream(&response,
-                             AppVersionQuad[0] >= 5 ? "streamid=video/0/0" : "streamid=video",
-                             &error)) {
-                Limelog("RTSP SETUP streamid=video request failed: %d\n", error);
-                ret = error;
-                goto Exit;
-            }
-
-            if (response.message.response.statusCode != 200) {
-                Limelog("RTSP SETUP streamid=video request failed: %d\n",
-                    response.message.response.statusCode);
-                ret = response.message.response.statusCode;
-                freeMessage(&response);
-                goto Exit;
-            }
-
-            // Parse the Sunshine ping payload protocol extension if present
-            memset(&VideoPingPayload, 0, sizeof(VideoPingPayload));
-            pingPayload = getOptionContent(response.options, "X-SS-Ping-Payload");
-            if (pingPayload != NULL && strlen(pingPayload) == sizeof(VideoPingPayload.payload)) {
-                memcpy(VideoPingPayload.payload, pingPayload, sizeof(VideoPingPayload.payload));
-            }
-
-            // Parse the video port out of the RTSP SETUP response
-            LC_ASSERT(VideoPortNumber == 0);
-            if (!parseServerPortFromTransport(&response, &VideoPortNumber)) {
-                // Use the well known port if parsing fails
-                VideoPortNumber = 47998;
-
-                Limelog("Video port: %u (RTSP parsing failed)\n", VideoPortNumber);
-            }
-            else {
-                Limelog("Video port: %u\n", VideoPortNumber);
-            }
-
+        if (response.message.response.statusCode != 200) {
+            Limelog("RTSP SETUP streamid=audio request failed: %d\n",
+                response.message.response.statusCode);
+            ret = response.message.response.statusCode;
             freeMessage(&response);
+            goto Exit;
         }
+
+        // Parse the audio port out of the RTSP SETUP response
+        LC_ASSERT(AudioPortNumber == 0);
+        if (!parseServerPortFromTransport(&response, &AudioPortNumber)) {
+            // Use the well known port if parsing fails
+            AudioPortNumber = 48000;
+
+            Limelog("Audio port: %u (RTSP parsing failed)\n", AudioPortNumber);
+        }
+        else {
+            Limelog("Audio port: %u\n", AudioPortNumber);
+        }
+
+        // Parse the Sunshine ping payload protocol extension if present
+        memset(&AudioPingPayload, 0, sizeof(AudioPingPayload));
+        pingPayload = getOptionContent(response.options, "X-SS-Ping-Payload");
+        if (pingPayload != NULL && strlen(pingPayload) == sizeof(AudioPingPayload.payload)) {
+            memcpy(AudioPingPayload.payload, pingPayload, sizeof(AudioPingPayload.payload));
+        }
+
+        // Let the audio stream know the port number is now finalized.
+        // NB: This is needed because audio stream init happens before RTSP,
+        // which is not the case for the video stream.
+        notifyAudioPortNegotiationComplete();
+
+        sessionId = getOptionContent(response.options, "Session");
+
+        if (sessionId == NULL) {
+            Limelog("RTSP SETUP streamid=audio is missing session attribute\n");
+            ret = -1;
+            freeMessage(&response);
+            goto Exit;
+        }
+
+        // Given there is a non-null session id, get the
+        // first token of the session until ";", which
+        // resolves any 454 session not found errors on
+        // standard RTSP server implementations.
+        // (i.e - sessionId = "DEADBEEFCAFE;timeout = 90")
+        sessionToken = strtok_r(sessionId, ";", &strtokCtx);
+        if (sessionToken == NULL || sessionToken[0] == '\0') {
+            Limelog("RTSP SETUP streamid=audio has malformed session attribute\n");
+            ret = -1;
+            freeMessage(&response);
+            goto Exit;
+        }
+      
+        sessionIdString = strdup(sessionToken);
+        if (sessionIdString == NULL) {
+            Limelog("Failed to duplicate session ID string\n");
+            ret = -1;
+            freeMessage(&response);
+            goto Exit;
+        }
+      
+
+        hasSessionId = true;
+
+        freeMessage(&response);
+    }
+
+    {
+        RTSP_MESSAGE response;
+        int error = -1;
+        char* pingPayload;
+
+        if (!setupStream(&response,
+                         "streamid=video/0/0",
+                         &error)) {
+            Limelog("RTSP SETUP streamid=video request failed: %d\n", error);
+            ret = error;
+            goto Exit;
+        }
+
+        if (response.message.response.statusCode != 200) {
+            Limelog("RTSP SETUP streamid=video request failed: %d\n",
+                response.message.response.statusCode);
+            ret = response.message.response.statusCode;
+            freeMessage(&response);
+            goto Exit;
+        }
+
+        // Parse the Sunshine ping payload protocol extension if present
+        memset(&VideoPingPayload, 0, sizeof(VideoPingPayload));
+        pingPayload = getOptionContent(response.options, "X-SS-Ping-Payload");
+        if (pingPayload != NULL && strlen(pingPayload) == sizeof(VideoPingPayload.payload)) {
+            memcpy(VideoPingPayload.payload, pingPayload, sizeof(VideoPingPayload.payload));
+        }
+
+        // Parse the video port out of the RTSP SETUP response
+        LC_ASSERT(VideoPortNumber == 0);
+        if (!parseServerPortFromTransport(&response, &VideoPortNumber)) {
+            // Use the well known port if parsing fails
+            VideoPortNumber = 47998;
+
+            Limelog("Video port: %u (RTSP parsing failed)\n", VideoPortNumber);
+        }
+        else {
+            Limelog("Video port: %u\n", VideoPortNumber);
+        }
+
+        freeMessage(&response);
+    }
+
     } // end !controlOnly
-    
+
     // Setup microphone stream if requested, before control stream to maintain logical order
     if (StreamConfig.enableMic) {
         RTSP_MESSAGE response;
@@ -1412,8 +1195,8 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
         char* pingPayload;
 
         if (!setupStream(&response,
-                        AppVersionQuad[0] >= 5 ? "streamid=mic/0/0" : "streamid=mic",
-                        &error)) {
+                         "streamid=mic/0/0",
+                         &error)) {
             Limelog("RTSP SETUP streamid=mic request failed: %d\n", error);
             ret = error;
             goto Exit;
@@ -1448,8 +1231,8 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
 
         freeMessage(&response);
     }
-    
-    if (AppVersionQuad[0] >= 5) {
+
+    {
         RTSP_MESSAGE response;
         int error = -1;
         char* connectData;
@@ -1457,7 +1240,7 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
         char* strtokCtx = NULL;
 
         if (!setupStream(&response,
-                         controlStreamId,
+                         CONTROL_STREAM_ID,
                          &error)) {
             Limelog("RTSP SETUP streamid=control request failed: %d\n", error);
             ret = error;
@@ -1505,10 +1288,10 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
             }
 
             // Given there is a non-null session id, get the
-            // first token of the session until ";", which 
+            // first token of the session until ";", which
             // resolves any 454 session not found errors on
             // standard RTSP server implementations.
-            // (i.e - sessionId = "DEADBEEFCAFE;timeout = 90") 
+            // (i.e - sessionId = "DEADBEEFCAFE;timeout = 90")
             sessionIdString = strdup(strtok_r(sessionId, ";", &strtokCtx));
             if (sessionIdString == NULL) {
                 Limelog("Failed to duplicate session ID string\n");
@@ -1551,7 +1334,7 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
     }
     else {
         // GFE 3.22 uses a single PLAY message
-        if (APP_VERSION_AT_LEAST(7, 1, 431)) {
+        {
             RTSP_MESSAGE response;
             int error = -1;
 
@@ -1571,89 +1354,12 @@ int performRtspHandshake(PSERVER_INFORMATION serverInfo) {
 
             freeMessage(&response);
         }
-        else {
-            {
-                RTSP_MESSAGE response;
-                int error = -1;
-
-                if (!playStream(&response, "streamid=video", &error)) {
-                    Limelog("RTSP PLAY streamid=video request failed: %d\n", error);
-                    ret = error;
-                    goto Exit;
-                }
-
-                if (response.message.response.statusCode != 200) {
-                    Limelog("RTSP PLAY streamid=video failed: %d\n",
-                        response.message.response.statusCode);
-                    ret = response.message.response.statusCode;
-                    freeMessage(&response);
-                    goto Exit;
-                }
-
-                freeMessage(&response);
-            }
-
-            {
-                RTSP_MESSAGE response;
-                int error = -1;
-
-                if (!playStream(&response, "streamid=audio", &error)) {
-                    Limelog("RTSP PLAY streamid=audio request failed: %d\n", error);
-                    ret = error;
-                    goto Exit;
-                }
-
-                if (response.message.response.statusCode != 200) {
-                    Limelog("RTSP PLAY streamid=audio failed: %d\n",
-                        response.message.response.statusCode);
-                    ret = response.message.response.statusCode;
-                    freeMessage(&response);
-                    goto Exit;
-                }
-
-                freeMessage(&response);
-            }
-
-            // Play microphone stream if it was setup
-            if (StreamConfig.enableMic) {
-                RTSP_MESSAGE response;
-                int error = -1;
-
-                if (!playStream(&response, "streamid=mic", &error)) {
-                    Limelog("RTSP PLAY streamid=mic request failed: %d\n", error);
-                    ret = error;
-                    goto Exit;
-                }
-
-                if (response.message.response.statusCode != 200) {
-                    Limelog("RTSP PLAY streamid=mic failed: %d\n",
-                        response.message.response.statusCode);
-                    ret = response.message.response.statusCode;
-                    freeMessage(&response);
-                    goto Exit;
-                }
-
-                freeMessage(&response);
-            }
-        }
     }
-    
+
+
     ret = 0;
 
 Exit:
-    // Cleanup the ENet stuff
-    if (useEnet) {
-        if (peer != NULL) {
-            enet_peer_disconnect_now(peer, 0);
-            peer = NULL;
-        }
-
-        if (client != NULL) {
-            enet_host_destroy(client);
-            client = NULL;
-        }
-    }
-
     if (sessionIdString != NULL) {
         free(sessionIdString);
         sessionIdString = NULL;

@@ -163,3 +163,7 @@ int LiGetNegotiatedAudioCodec(void) {
 int LiGetNegotiatedAudioBitrate(void) {
     return NegotiatedAudioBitrate;
 }
+
+void LiSetLoggingCallback(LiLogMessage logCallback) {
+    LogMessageCb = logCallback;
+}
