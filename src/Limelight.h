@@ -594,6 +594,14 @@ typedef void(*ConnListenerSetControllerLED)(uint16_t controllerNumber, uint8_t r
 // resolution accordingly.
 typedef void(*ConnListenerResolutionChanged)(uint32_t width, uint32_t height);
 
+// This callback is invoked when the host (Foundation Sunshine fork) reports
+// that the active session's bitrate budget has changed on the host side
+// (for example due to HTTP /bitrate, ABR feedback, or a host-side bitrate cap).
+// bitrateKbps is the applied total session bitrate in Kbps, including FEC and
+// after host caps have been applied. Requires the client to advertise
+// ML_FF_BITRATE_CALLBACK (0x4000) in x-ml-general.featureFlags.
+typedef void(*ConnListenerBitrateChanged)(int bitrateKbps);
+
 // This callback is invoked when the host (Sunshine fork) pushes a clipboard payload
 // to the client. `data`/`length` is an opaque protocol-defined byte string (currently
 // the v1 wire format: u8 version=1, u8 kind, u32 token, u32 length, bytes payload
@@ -617,6 +625,7 @@ typedef struct _CONNECTION_LISTENER_CALLBACKS {
     ConnListenerSetAdaptiveTriggers setAdaptiveTriggers;
     ConnListenerResolutionChanged resolutionChanged;
     ConnListenerClipboardData clipboardData;
+    ConnListenerBitrateChanged bitrateChanged;
 } CONNECTION_LISTENER_CALLBACKS, *PCONNECTION_LISTENER_CALLBACKS;
 
 // Use this function to zero the connection callbacks when allocated on the stack or heap
@@ -1000,6 +1009,22 @@ int LiSendHighResHScrollEvent(short scrollAmount);
 #define LI_CLIPBOARD_KIND_REF  3
 int LiSendClipboardData(const void* payload, int length);
 
+// Request a runtime change of the session's total bitrate budget (Kbps).
+// This is a Foundation Sunshine protocol extension (control packet 0x5506,
+// dynamic parameter type BITRATE = 2) and uses the already-established
+// encrypted control stream. The value is the session total bitrate budget in
+// Kbps (1..800000), matching the configured video bitrate semantics; the host
+// still applies its own cap and audio/overhead/FEC allocation, and may report
+// the applied total through ConnListenerBitrateChanged if that callback was
+// negotiated (host feature flag LI_FF_BITRATE_CALLBACK / client opt-in
+// ML_FF_BITRATE_CALLBACK, both 0x4000).
+//
+// Returns 0 when the request was queued successfully, -1 for an invalid
+// bitrate, -2 when the host is not a Sunshine host advertising bitrate
+// callbacks, -3 when the control stream is not connected, and -4 when sending
+// the control packet failed.
+int LiRequestBitrateChange(int bitrateKbps);
+
 // This function returns a time in microseconds with an implementation-defined epoch.
 // It should only ever be compared with the return value from a previous call to itself.
 uint64_t LiGetMicroseconds(void);
@@ -1164,6 +1189,7 @@ void LiRequestIdrFrame(void);
 // This function returns any extended feature flags supported by the host.
 #define LI_FF_PEN_TOUCH_EVENTS        0x01 // LiSendTouchEvent()/LiSendPenEvent() supported
 #define LI_FF_CONTROLLER_TOUCH_EVENTS 0x02 // LiSendControllerTouchEvent() supported
+#define LI_FF_BITRATE_CALLBACK        0x4000 // Host sends runtime bitrate updates via 0x5506
 uint32_t LiGetHostFeatureFlags(void);
 
 // Returns the audio codec actually negotiated for this session. See AUDIO_CODEC_*

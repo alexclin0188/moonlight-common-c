@@ -88,6 +88,9 @@ typedef struct _QUEUED_ASYNC_CALLBACK {
             uint8_t left[DS_EFFECT_PAYLOAD_SIZE];
             uint8_t right[DS_EFFECT_PAYLOAD_SIZE];
         } dsAdaptiveTrigger;
+        struct {
+            int32_t bitrateKbps;
+        } dynamicBitrate;
     } data;
     LINKED_BLOCKING_QUEUE_ENTRY entry;
 } QUEUED_ASYNC_CALLBACK, *PQUEUED_ASYNC_CALLBACK;
@@ -113,6 +116,10 @@ static PLT_MUTEX resolutionMutex;
 
 // Sunshine unified dynamic parameter change payload types (see Sunshine src/video.h)
 #define SS_DYNAMIC_PARAM_TYPE_RESOLUTION 0
+#define SS_DYNAMIC_PARAM_TYPE_BITRATE 2
+
+#define SS_DYNAMIC_BITRATE_MIN_KBPS 1
+#define SS_DYNAMIC_BITRATE_MAX_KBPS 800000
 
 static int intervalGoodFrameCount;
 static int intervalTotalFrameCount;
@@ -925,6 +932,22 @@ static void asyncCallbackThreadFunc(void* context) {
                 }
             }
             break;
+        case PTYPE_DYNAMIC_PARAM_CHANGE:
+            // Runtime bitrate update from the host (0x5506, param type BITRATE).
+            // Only the most recent applied value matters, so coalesce queued updates.
+            while (LbqPeekQueueElement(&asyncCallbackQueue, (void**)&nextCb) == LBQ_SUCCESS && nextCb->packetType == queuedCb->packetType) {
+                if (LbqPollQueueElement(&asyncCallbackQueue, (void**)&nextCb) != LBQ_SUCCESS) {
+                    break;
+                }
+
+                free(queuedCb);
+                queuedCb = nextCb;
+            }
+
+            if (ListenerCallbacks.bitrateChanged != NULL) {
+                ListenerCallbacks.bitrateChanged(queuedCb->data.dynamicBitrate.bitrateKbps);
+            }
+            break;
         default:
             // Unhandled packet type from queueAsyncCallback()
             LC_ASSERT(false);
@@ -1007,13 +1030,40 @@ static void queueAsyncCallback(PNVCTL_ENET_PACKET_HEADER_V1 ctlHdr, int packetLe
         // Payload format (little-endian):
         // - int32 param_type
         // - param payload (for RESOLUTION: int32 width, int32 height)
+        // - param payload (for BITRATE: int32 bitrate_kbps)
+        const int payloadLength = packetLength - (int)sizeof(*ctlHdr);
         uint32_t paramType = 0;
+        if (payloadLength < (int)sizeof(uint32_t)) {
+            free(queuedCb);
+            return;
+        }
         BbGet32(&bb, &paramType);
 
         if (paramType == SS_DYNAMIC_PARAM_TYPE_RESOLUTION) {
             // Resolution data is already processed in the receive thread to update global state.
             // Map onto the existing resolutionChanged callback.
             queuedCb->packetType = PTYPE_RESOLUTION_CHANGE;
+        }
+        else if (paramType == SS_DYNAMIC_PARAM_TYPE_BITRATE) {
+            uint32_t bitrateKbps = 0;
+
+            // The host only sends this callback after the client opted in via
+            // ML_FF_BITRATE_CALLBACK; still validate the feature bit and payload.
+            if (payloadLength < 8 ||
+                    !(SunshineFeatureFlags & LI_FF_BITRATE_CALLBACK) ||
+                    ListenerCallbacks.bitrateChanged == NULL) {
+                free(queuedCb);
+                return;
+            }
+
+            BbGet32(&bb, &bitrateKbps);
+            if (bitrateKbps < SS_DYNAMIC_BITRATE_MIN_KBPS ||
+                    bitrateKbps > SS_DYNAMIC_BITRATE_MAX_KBPS) {
+                free(queuedCb);
+                return;
+            }
+
+            queuedCb->data.dynamicBitrate.bitrateKbps = (int32_t) bitrateKbps;
         }
         else {
             // Ignore unsupported dynamic parameter types for now
@@ -1632,6 +1682,50 @@ int LiSendClipboardData(const void* payload, int length) {
     }
 
     if (!sendMessageEnet(PTYPE_CLIPBOARD, (unsigned int)length, payload,
+                         CTRL_CHANNEL_GENERIC, ENET_PACKET_FLAG_RELIABLE, false)) {
+        return -4;
+    }
+
+    return 0;
+}
+
+// Request a runtime change of the session's total video bitrate budget (Kbps).
+// This uses the Foundation Sunshine unified dynamic-parameter control packet
+// (0x5506, parameter type BITRATE = 2). The payload is eight little-endian
+// bytes: int32 param_type, int32 bitrate_kbps.
+int LiRequestBitrateChange(int bitrateKbps) {
+    uint8_t payload[8];
+    uint32_t paramType = SS_DYNAMIC_PARAM_TYPE_BITRATE;
+    uint32_t value;
+
+    if (bitrateKbps < SS_DYNAMIC_BITRATE_MIN_KBPS ||
+        bitrateKbps > SS_DYNAMIC_BITRATE_MAX_KBPS) {
+        return -1;
+    }
+
+    // Foundation Sunshine advertises LI_FF_BITRATE_CALLBACK (0x4000) in
+    // x-ss-general.featureFlags. GFE and Sunshine hosts without this extension
+    // would silently ignore 0x5506, so report unsupported instead of pretending
+    // the request succeeded.
+    if (!IS_SUNSHINE() || !(SunshineFeatureFlags & LI_FF_BITRATE_CALLBACK)) {
+        return -2;
+    }
+
+    if (peer == NULL || peer->state != ENET_PEER_STATE_CONNECTED) {
+        return -3;
+    }
+
+    value = (uint32_t) bitrateKbps;
+    payload[0] = (uint8_t) (paramType & 0xFF);
+    payload[1] = (uint8_t) ((paramType >> 8) & 0xFF);
+    payload[2] = (uint8_t) ((paramType >> 16) & 0xFF);
+    payload[3] = (uint8_t) ((paramType >> 24) & 0xFF);
+    payload[4] = (uint8_t) (value & 0xFF);
+    payload[5] = (uint8_t) ((value >> 8) & 0xFF);
+    payload[6] = (uint8_t) ((value >> 16) & 0xFF);
+    payload[7] = (uint8_t) ((value >> 24) & 0xFF);
+
+    if (!sendMessageEnet(PTYPE_DYNAMIC_PARAM_CHANGE, sizeof(payload), payload,
                          CTRL_CHANNEL_GENERIC, ENET_PACKET_FLAG_RELIABLE, false)) {
         return -4;
     }
